@@ -4,9 +4,11 @@ import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronsUpDown, Search } fro
 import benzingaLogo from "./provider-icons/benzinga.png";
 import finvizLogo from "./provider-icons/finviz.png";
 import googleLogo from "./provider-icons/google.ico";
+import ibkrLogo from "./provider-icons/ibkr.ico";
 import stockAnalysisLogo from "./provider-icons/stockanalysis.png";
 import stocktwitsLogo from "./provider-icons/stocktwits.png";
 import tradingViewLogo from "./provider-icons/tradingview.ico";
+import webullLogo from "./provider-icons/webull.png";
 import yahooLogo from "./provider-icons/yahoo.png";
 
 type Session = "regular" | "afterhours" | "premarket";
@@ -49,7 +51,6 @@ export type ScanResults = {
   session?: Session | "paused" | null;
   scan_note?: string | null;
   price_gain_rows?: Stock[];
-  trading_day?: string;
 };
 
 const numberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
@@ -76,13 +77,13 @@ type Column = {
   render: (stock: Stock) => ReactNode;
 };
 
-const exchanges: Record<string, { google: string; tradingView: string }> = {
-  NASDAQ: { google: "NASDAQ", tradingView: "NASDAQ" },
-  NYSE: { google: "NYSE", tradingView: "NYSE" },
-  AMEX: { google: "NYSEAMERICAN", tradingView: "AMEX" },
-  ARCA: { google: "NYSEARCA", tradingView: "AMEX" },
-  BATS: { google: "BATS", tradingView: "CBOE" },
-  OTC: { google: "OTCMKTS", tradingView: "OTC" },
+const exchanges: Record<string, { google: string; tradingView: string; webull: string }> = {
+  NASDAQ: { google: "NASDAQ", tradingView: "NASDAQ", webull: "nasdaq" },
+  NYSE: { google: "NYSE", tradingView: "NYSE", webull: "nyse" },
+  AMEX: { google: "NYSEAMERICAN", tradingView: "AMEX", webull: "amex" },
+  ARCA: { google: "NYSEARCA", tradingView: "AMEX", webull: "nysearca" },
+  BATS: { google: "BATS", tradingView: "CBOE", webull: "bats" },
+  OTC: { google: "OTCMKTS", tradingView: "OTC", webull: "otcmkts" },
 };
 
 const exchangeAliases: Record<string, string> = {
@@ -96,7 +97,14 @@ function TickerLinks({ ticker, exchange }: Pick<Stock, "ticker" | "exchange">) {
   const listing = exchanges[exchangeAliases[market] ?? market];
   const symbol = encodeURIComponent(ticker.replace(/\./g, "-"));
   const classSymbol = ticker.replace(/-/g, ".");
+  const webullTicker = encodeURIComponent(ticker.toLowerCase().replace(/\./g, "-"));
+  const ibkrTicker = encodeURIComponent(classSymbol.replace(/\./g, " "));
   const links = [
+    { name: "Webull", icon: webullLogo, href: listing
+      ? `https://www.webull.com/quote/${listing.webull}-${webullTicker}`
+      : `https://www.google.com/search?q=${encodeURIComponent(`site:webull.com/quote/ "${ticker}"`)}` },
+    { name: "Interactive Brokers", icon: ibkrLogo,
+      href: `https://www.interactivebrokers.com/en/trading/products-exchanges.php#/products/${ibkrTicker}?product=STK&region=US` },
     { name: "Yahoo Finance", icon: yahooLogo, href: `https://finance.yahoo.com/quote/${symbol}/` },
     { name: "Google Finance", icon: googleLogo, href: listing
       ? `https://www.google.com/finance/quote/${encodeURIComponent(`${classSymbol}:${listing.google}`)}?hl=en`
@@ -226,11 +234,11 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
       <div className="stocks-heading">
         <div>
           <div className="title-with-count">
-            <h2 id="stocks-heading">{showingPriceGain ? "Price & gain candidates" : "Matching stocks"}</h2>
+            <h2 id="stocks-heading">{showingPriceGain ? "Price, gain & volume candidates" : "Matching stocks"}</h2>
             <span className="count-badge">{search ? `${visibleStocks.length} / ${stocks.length}` : stocks.length}</span>
           </div>
           <p>{summary}</p>
-          {showingPriceGain && <p className="scan-note">These quotes pass the enabled price and gain checks.</p>}
+          {showingPriceGain && <p className="scan-note">These quotes pass the enabled price, gain, and minimum volume checks.</p>}
           {note && <p className="scan-note">{note}</p>}
         </div>
         <span className="auto-refresh"><span className="live-dot" /> Refreshes while open</span>
@@ -242,7 +250,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
               All filters ({fullMatches.length})
             </button>
             <button type="button" aria-pressed={showingPriceGain} onClick={() => setResultsMode("price-gain")}>
-              Price & gain ({priceGainRows.length})
+              Price, gain & volume ({priceGainRows.length})
             </button>
           </div>
         </div>

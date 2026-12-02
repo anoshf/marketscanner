@@ -6,6 +6,7 @@ type Config = {
   MIN_PRICE: number;
   MAX_PRICE: number;
   MIN_DAY_CHANGE_PCT: number;
+  MIN_VOLUME: number;
   MIN_REL_VOLUME: number;
   MAX_FREE_FLOAT: number;
   MIN_TURNOVER_PCT: number;
@@ -33,19 +34,20 @@ type Setting = {
   label: string;
   description: string;
   step: number;
-  integer?: boolean;
+  displayUnit?: number;
 };
 
 const settings: Setting[] = [
   { key: "MIN_PRICE", label: "Minimum price", description: "Lowest stock price to consider", step: 0.01 },
   { key: "MAX_PRICE", label: "Maximum price", description: "Highest stock price to consider", step: 0.01 },
   { key: "MIN_DAY_CHANGE_PCT", label: "Minimum gain (%)", description: "Minimum price increase for the current session", step: 0.1 },
+  { key: "MIN_VOLUME", label: "Minimum volume (millions)", description: "Shares traded. Enter 1 for 1 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_REL_VOLUME", label: "Minimum relative volume", description: "Volume compared with 3-month average", step: 0.1 },
-  { key: "MAX_FREE_FLOAT", label: "Maximum free float", description: "Shares available to trade", step: 1, integer: true },
+  { key: "MAX_FREE_FLOAT", label: "Maximum free float (millions)", description: "Shares available to trade. Enter 2.5 for 2.5 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_TURNOVER_PCT", label: "Minimum turnover", description: "Minimum share turnover (%)", step: 0.1 },
   { key: "SUPPORT_TOLERANCE_PCT", label: "Support tolerance", description: "Requires a support bounce when on. 0.015 means 1.5%.", step: 0.001 },
-  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 60 seconds when off.", step: 1, integer: true },
-  { key: "ALERT_COOLDOWN_SEC", label: "Alert cooldown", description: "Extra wait between trading dates in seconds. Daily duplicate protection is always on.", step: 1, integer: true },
+  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 60 seconds when off.", step: 1 },
+  { key: "ALERT_COOLDOWN_SEC", label: "Alert cooldown", description: "Extra wait between trading dates in seconds. Daily duplicate protection is always on.", step: 1 },
 ];
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -224,7 +226,7 @@ function App() {
           <div id="settings-content" className="settings-content" hidden={!settingsExpanded}>
             <div className="settings-grid">
               {settings.map((setting) => {
-                const { key, label, description, step } = setting;
+                const { key, label, description, step, displayUnit = 1 } = setting;
                 const enabled = !config.DISABLED_SETTINGS.includes(key);
                 return (
                   <div className="setting-field" key={key}>
@@ -253,17 +255,18 @@ function App() {
                         step={step}
                         min={key === "SCAN_INTERVAL_SEC" ? 1 : 0}
                         disabled={!enabled}
-                        defaultValue={config[key]}
+                        defaultValue={config[key] / displayUnit}
                         onBlur={(event) => {
                           const input = event.currentTarget;
-                          const value = input.valueAsNumber;
-                          if (!Number.isFinite(value)) {
-                            input.value = String(config[key]);
+                          const entered = input.valueAsNumber;
+                          if (!Number.isFinite(entered)) {
+                            input.value = String(config[key] / displayUnit);
                             return;
                           }
+                          const value = displayUnit === 1 ? entered : Math.round(entered * displayUnit);
                           void saveConfig((current) => value === current[key] ? current : { ...current, [key]: value }).then((saved) => {
-                            if (!saved && input.valueAsNumber === value) {
-                              input.value = String(savedConfig.current?.[key] ?? config[key]);
+                            if (input.valueAsNumber === entered) {
+                              input.value = String(saved ? value / displayUnit : (savedConfig.current?.[key] ?? config[key]) / displayUnit);
                             }
                           });
                         }}

@@ -3,32 +3,35 @@ import type { ScanResults, Stock } from "./StockResults";
 export const defaults = {
   MIN_PRICE: 2,
   MAX_PRICE: 20,
-  MIN_DAY_CHANGE_PCT: 10,
+  MIN_DAY_CHANGE_PCT: 15,
+  MIN_VOLUME: 1_000_000,
   MIN_REL_VOLUME: 5,
   MAX_FREE_FLOAT: 20_000_000,
   MIN_TURNOVER_PCT: 20,
   SUPPORT_TOLERANCE_PCT: 0.015,
   SCAN_INTERVAL_SEC: 60,
-  ALERT_COOLDOWN_SEC: 1800,
 };
 
 export type NumericSetting = keyof typeof defaults;
-export type Config = typeof defaults & { DISABLED_SETTINGS: NumericSetting[]; alerts: boolean };
+const numericSettings = Object.keys(defaults) as NumericSetting[];
+export type Config = typeof defaults & { DISABLED_SETTINGS: NumericSetting[] };
 
 const initial: Config = {
-  ...defaults, MIN_PRICE: 1, MAX_PRICE: 1500, MIN_DAY_CHANGE_PCT: 5,
-  DISABLED_SETTINGS: [], alerts: true,
+  ...defaults, MIN_PRICE: 1, MAX_PRICE: 1500,
+  DISABLED_SETTINGS: [],
 };
 export const settingsKey = "momentum-scanner-settings-v1";
 
 export function validate(config: Config) {
-  if (!(Object.keys(defaults) as NumericSetting[]).every((key) => Number.isFinite(config[key]) && config[key] >= 0))
+  if (!numericSettings.every((key) => Number.isFinite(config[key]) && config[key] >= 0))
     throw new Error("Settings must be finite, nonnegative numbers.");
   if (!config.MIN_PRICE || !config.MAX_PRICE) throw new Error("Price limits must be positive.");
   if (!config.DISABLED_SETTINGS.some((key) => key === "MIN_PRICE" || key === "MAX_PRICE") && config.MAX_PRICE <= config.MIN_PRICE)
     throw new Error("Maximum price must be greater than minimum price.");
   if (!Number.isSafeInteger(config.MAX_FREE_FLOAT) || config.MAX_FREE_FLOAT < 1)
     throw new Error("Maximum free float must be a positive whole number.");
+  if (!Number.isSafeInteger(config.MIN_VOLUME))
+    throw new Error("Minimum volume must be a whole number of shares.");
   if (config.SCAN_INTERVAL_SEC < 1 || config.SCAN_INTERVAL_SEC > 86_400)
     throw new Error("Scan interval must be between 1 and 86,400 seconds.");
   if (config.SUPPORT_TOLERANCE_PCT > 1) throw new Error("Support tolerance must be between 0 and 1.");
@@ -38,8 +41,16 @@ export function validate(config: Config) {
 export function loadConfig(): Config {
   try {
     const raw = JSON.parse(localStorage.getItem(settingsKey) ?? "null");
-    if (raw && Array.isArray(raw.DISABLED_SETTINGS) && typeof raw.alerts === "boolean")
-      return validate({ ...initial, ...raw });
+    if (raw && Array.isArray(raw.DISABLED_SETTINGS)) {
+      const config = {
+        ...initial,
+        DISABLED_SETTINGS: numericSettings.filter((key) => raw.DISABLED_SETTINGS.includes(key)),
+      };
+      for (const key of numericSettings) {
+        if (Object.prototype.hasOwnProperty.call(raw, key)) config[key] = raw[key];
+      }
+      return validate(config);
+    }
   } catch {
     return initial;
   }
@@ -47,8 +58,7 @@ export function loadConfig(): Config {
 }
 
 const eastern = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York", weekday: "short", year: "numeric", month: "2-digit",
-  day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  timeZone: "America/New_York", weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 type Session = NonNullable<Stock["session"]>;
 
@@ -61,7 +71,7 @@ export function marketClock(now: Date) {
     if (minute >= 570 && minute < 960) session = "regular";
     if (minute >= 960 && minute < 1200) session = "afterhours";
   }
-  return { session, day: `${date.year}-${date.month}-${date.day}` };
+  return session;
 }
 
 const columns = [
@@ -76,7 +86,7 @@ type ScreenerRow = { s: string; d: unknown[] };
 const finite = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 
 export async function scanMarket(config: Config, now: Date, signal: AbortSignal): Promise<ScanResults> {
-  const { session, day } = marketClock(now);
+  const session = marketClock(now);
   if (session === "paused") {
     return { stocks: [], last_scan: null, session, scan_note: "TradingView coverage runs from 4 a.m. to 8 p.m. Eastern on weekdays." };
   }
@@ -133,6 +143,7 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
       || (enabled("MIN_DAY_CHANGE_PCT") && (gain === null || gain < config.MIN_DAY_CHANGE_PCT))) continue;
 
     const volume = number(session === "regular" ? "volume" : session === "premarket" ? "premarket_volume" : "postmarket_volume");
+    if (enabled("MIN_VOLUME") && (volume === null || volume < config.MIN_VOLUME)) continue;
     const average = number("average_volume_90d_calc");
     const float = number("float_shares_outstanding");
     const shares = number("total_shares_outstanding_fundamental") || float;
@@ -170,7 +181,7 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     ? "Support uses the current five-minute bar and session or weekly lows."
     : "Support bounce data is unavailable in extended hours. Turn off that filter to see full matches.";
   return {
-    stocks, last_scan: checkedAt, session, trading_day: day, candidate_count: priceGain.length,
+    stocks, last_scan: checkedAt, session, candidate_count: priceGain.length,
     match_count: stocks.length, price_gain_rows: priceGain,
     scan_note: `TradingView screener snapshots. ${delayed ? "Some quotes are delayed. " : ""}${note}`,
   };

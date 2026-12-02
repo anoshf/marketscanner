@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, ChevronDown, RotateCcw, SlidersHorizontal } from "lucide-react";
 import StockResults, { type ScanResults } from "./StockResults";
 
@@ -9,19 +9,19 @@ type Setting = {
   label: string;
   description: string;
   step: number;
-  integer?: boolean;
+  displayUnit?: number;
 };
 
 const settings: Setting[] = [
   { key: "MIN_PRICE", label: "Minimum price", description: "Lowest stock price to consider", step: 0.01 },
   { key: "MAX_PRICE", label: "Maximum price", description: "Highest stock price to consider", step: 0.01 },
   { key: "MIN_DAY_CHANGE_PCT", label: "Minimum gain (%)", description: "Minimum price increase for the current session", step: 0.1 },
+  { key: "MIN_VOLUME", label: "Minimum volume (millions)", description: "Shares traded. Enter 1 for 1 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_REL_VOLUME", label: "Minimum relative volume", description: "Volume compared with 3-month average", step: 0.1 },
-  { key: "MAX_FREE_FLOAT", label: "Maximum free float", description: "Shares available to trade", step: 1, integer: true },
+  { key: "MAX_FREE_FLOAT", label: "Maximum free float (millions)", description: "Shares available to trade. Enter 2.5 for 2.5 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_TURNOVER_PCT", label: "Minimum turnover", description: "Minimum share turnover (%)", step: 0.1 },
   { key: "SUPPORT_TOLERANCE_PCT", label: "Support tolerance", description: "Requires a regular-hours bounce near a session or weekly low. 0.015 means 1.5%.", step: 0.001 },
-  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 60 seconds when off.", step: 1, integer: true },
-  { key: "ALERT_COOLDOWN_SEC", label: "Alert cooldown", description: "Extra wait between trading dates in seconds. Daily duplicate protection is always on.", step: 1, integer: true },
+  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 60 seconds when off.", step: 1 },
 ];
 
 function App() {
@@ -30,19 +30,9 @@ function App() {
   const [settingsExpanded, setSettingsExpanded] = useState(true);
   const [scanError, setScanError] = useState("");
   const [notice, setNotice] = useState("");
-  const [alert, setAlert] = useState("");
   const [scanning, setScanning] = useState(false);
   const [revision, setRevision] = useState(0);
   const savedConfig = useRef(config);
-  const alertHistory = useRef<Record<string, { day: string; time: number }>>({});
-
-  useEffect(() => {
-    try {
-      alertHistory.current = JSON.parse(localStorage.getItem("momentum-scanner-alerts") ?? "{}") ?? {};
-    } catch {
-      alertHistory.current = {};
-    }
-  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -57,23 +47,6 @@ function App() {
         setScan((previous) => result.session === "paused" && previous.last_scan
           ? { ...previous, session: "paused", scan_note: result.scan_note } : result);
         setScanError("");
-        if (config.alerts && result.trading_day) {
-          const now = Date.now();
-          const cooldown = config.DISABLED_SETTINGS.includes("ALERT_COOLDOWN_SEC") ? 0 : config.ALERT_COOLDOWN_SEC;
-          const matches = result.stocks.filter(({ ticker }) => {
-            const previous = alertHistory.current[ticker];
-            return !previous || (previous.day !== result.trading_day && now - previous.time >= cooldown * 1000);
-          });
-          if (matches.length) {
-            for (const { ticker } of matches) alertHistory.current[ticker] = { day: result.trading_day, time: now };
-            try {
-              localStorage.setItem("momentum-scanner-alerts", JSON.stringify(alertHistory.current));
-            } catch {
-              // In-memory alert history remains available for this session.
-            }
-            setAlert(`New matches · ${matches.map(({ ticker }) => ticker).join(", ")}`);
-          }
-        }
       } catch (error) {
         if (!controller.signal.aborted)
           setScanError(error instanceof TypeError || (error instanceof Error && error.name === "AbortError")
@@ -153,13 +126,6 @@ function App() {
                 </span>
               </button>
             </h2>
-            <div className="notification-controls">
-              <button type="button" role="switch" aria-checked={config.alerts} className="notification-switch"
-                onClick={() => void saveConfig((current) => ({ ...current, alerts: !current.alerts }))}>
-                <span>In-app alerts</span>
-                <span className="notification-state" aria-hidden>{config.alerts ? "On" : "Off"}</span>
-              </button>
-            </div>
             <button
               type="button"
               className="settings-collapse"
@@ -177,7 +143,7 @@ function App() {
           <div id="settings-content" className="settings-content" hidden={!settingsExpanded}>
             <div className="settings-grid">
               {settings.map((setting) => {
-                const { key, label, description, step } = setting;
+                const { key, label, description, step, displayUnit = 1 } = setting;
                 const enabled = !config.DISABLED_SETTINGS.includes(key);
                 return (
                   <div className="setting-field" key={key}>
@@ -206,17 +172,18 @@ function App() {
                         step={step}
                         min={key === "SCAN_INTERVAL_SEC" ? 1 : 0}
                         disabled={!enabled}
-                        defaultValue={config[key]}
+                        defaultValue={config[key] / displayUnit}
                         onBlur={(event) => {
                           const input = event.currentTarget;
-                          const value = input.valueAsNumber;
-                          if (!Number.isFinite(value)) {
-                            input.value = String(config[key]);
+                          const entered = input.valueAsNumber;
+                          if (!Number.isFinite(entered)) {
+                            input.value = String(config[key] / displayUnit);
                             return;
                           }
+                          const value = displayUnit === 1 ? entered : Math.round(entered * displayUnit);
                           void saveConfig((current) => value === current[key] ? current : { ...current, [key]: value }).then((saved) => {
-                            if (!saved && input.valueAsNumber === value) {
-                              input.value = String(savedConfig.current?.[key] ?? config[key]);
+                            if (input.valueAsNumber === entered) {
+                              input.value = String(saved ? value / displayUnit : (savedConfig.current?.[key] ?? config[key]) / displayUnit);
                             }
                           });
                         }}
@@ -230,7 +197,7 @@ function App() {
             <div className="settings-footer">
               <span className="feedback" role="status">{notice}</span>
               <div className="actions">
-                <button className="button button-secondary" onClick={() => void saveConfig((current) => ({ ...defaults, DISABLED_SETTINGS: [], alerts: current.alerts }))}>
+                <button className="button button-secondary" onClick={() => void saveConfig(() => ({ ...defaults, DISABLED_SETTINGS: [] }))}>
                   <RotateCcw size={16} /> Reset
                 </button>
               </div>
@@ -239,10 +206,6 @@ function App() {
         </section>
 
         {scanError && <p role="alert">{scanError}</p>}
-        {alert && <div className="panel scan-alert" role="status">
-          <span>{alert}</span>
-          <button className="button button-secondary" onClick={() => setAlert("")}>Dismiss</button>
-        </div>}
         <StockResults scan={scan} />
         <footer className="page-footer">Stock results update after each scanner cycle.</footer>
       </div>

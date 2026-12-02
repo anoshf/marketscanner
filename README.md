@@ -1,6 +1,6 @@
 # Momentum Scanner
 
-The React app fetches US stock screener snapshots directly from TradingView, applies your filters in the browser, and saves settings and in-app alert history on each device.
+The React app fetches US stock screener snapshots directly from TradingView, applies your filters in the browser, and saves settings on each device.
 
 ## Releases
 
@@ -10,7 +10,7 @@ The React app fetches US stock screener snapshots directly from TradingView, app
 | Android tablet | Extract [v2-android-tablet.zip](releases/v2-android-tablet.zip) to an HTTPS static host. Open the URL in Chrome and choose **Install app** or **Add to Home screen**. |
 | iPhone or iPad | Extract [v3-ios.zip](releases/v3-ios.zip) to an HTTPS static host. Open the URL in Safari and choose **Share → Add to Home Screen**. |
 
-The mobile packages also run in the browser. You can host either ZIP on its own URL path. The app shell can reopen offline after a successful online load. Quotes and new scans need an internet connection. Keep the app open to receive in-app alerts.
+The mobile packages also run in the browser. You can host either ZIP on its own URL path. The app shell can reopen offline after a successful online load. Quotes and new scans need an internet connection.
 
 Scans run on the weekday schedule from 4 a.m. to 8 p.m. Eastern, subject to available provider snapshots. The app checks up to 100 price-and-gain candidates per scan. Quotes may be delayed. The regular-hours support signal uses TradingView’s five-minute bar and session or weekly lows. During extended hours, disable the support filter to allow full matches. News catalysts are unverified.
 

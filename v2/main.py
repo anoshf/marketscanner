@@ -29,7 +29,8 @@ SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL")
 
 MIN_PRICE = 2.00
 MAX_PRICE = 20.00
-MIN_DAY_CHANGE_PCT = 10.0       # Up > 10% on the day
+MIN_DAY_CHANGE_PCT = 15.0       # Minimum session gain in percent
+MIN_VOLUME = 1_000_000                 # Minimum shares traded
 MIN_REL_VOLUME = 5.0            # Over 5x average relative volume
 MAX_FREE_FLOAT = 20_000_000     # Float < 20M shares
 MIN_TURNOVER_PCT = 20.0         # High turnover % threshold
@@ -50,6 +51,7 @@ CONFIG_DEFAULTS = {
     "MIN_PRICE": MIN_PRICE,
     "MAX_PRICE": MAX_PRICE,
     "MIN_DAY_CHANGE_PCT": MIN_DAY_CHANGE_PCT,
+    "MIN_VOLUME": MIN_VOLUME,
     "MIN_REL_VOLUME": MIN_REL_VOLUME,
     "MAX_FREE_FLOAT": MAX_FREE_FLOAT,
     "MIN_TURNOVER_PCT": MIN_TURNOVER_PCT,
@@ -82,6 +84,7 @@ def validate_configuration(config):
         raise ValueError("Configuration must include all supported settings.")
     config = dict(config)
     legacy_bypass = config.pop("BYPASS_FILTERS", False)
+    config.setdefault("MIN_VOLUME", CONFIG_DEFAULTS["MIN_VOLUME"])
     for key in NOTIFICATION_SETTINGS:
         config.setdefault(key, CONFIG_DEFAULTS[key])
     config.setdefault("DISABLED_SETTINGS", [
@@ -111,7 +114,7 @@ def validate_configuration(config):
             raise ValueError(f"{key} must be a number.")
         if not math.isfinite(value):
             raise ValueError(f"{key} must be finite.")
-        validated[key] = int(value) if key == "MAX_FREE_FLOAT" else float(value)
+        validated[key] = int(value) if key in {"MAX_FREE_FLOAT", "MIN_VOLUME"} else float(value)
 
     if min(validated["MIN_PRICE"], validated["MAX_PRICE"]) <= 0:
         raise ValueError("Price limits must be positive.")
@@ -122,6 +125,8 @@ def validate_configuration(config):
         raise ValueError("Maximum free float must be a positive whole number.")
     if validated["MAX_FREE_FLOAT"] != config["MAX_FREE_FLOAT"]:
         raise ValueError("Maximum free float must be a whole number.")
+    if config["MIN_VOLUME"] < 0 or validated["MIN_VOLUME"] != config["MIN_VOLUME"]:
+        raise ValueError("Minimum volume must be a nonnegative whole number of shares.")
     if validated["SCAN_INTERVAL_SEC"] < 1:
         raise ValueError("Scan interval must be at least one second.")
     if validated["ALERT_COOLDOWN_SEC"] < 0:
@@ -408,6 +413,9 @@ def filter_price_gain(quotes, config):
         if ("MIN_PRICE" in disabled or quote["price"] >= config["MIN_PRICE"])
         and ("MAX_PRICE" in disabled or quote["price"] <= config["MAX_PRICE"])
         and ("MIN_DAY_CHANGE_PCT" in disabled or quote["day_change_pct"] >= config["MIN_DAY_CHANGE_PCT"])
+        and ("MIN_VOLUME" in disabled or (
+            quote.get("volume") is not None and quote["volume"] >= config["MIN_VOLUME"]
+        ))
     ]
 
 
@@ -571,6 +579,10 @@ def analyze_ticker(symbol, config=None, scan_time=None):
     today_support = today_low
     today_resistance = today_high
     today_volume = float(today_intra["Volume"].sum())
+    if "MIN_VOLUME" not in disabled and (
+        not math.isfinite(today_volume) or today_volume < config["MIN_VOLUME"]
+    ):
+        return None
 
     prior_close = next(
         (
