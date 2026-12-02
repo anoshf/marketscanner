@@ -1,10 +1,19 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronsUpDown, Search } from "lucide-react";
 
+import benzingaLogo from "./provider-icons/benzinga.png";
+import finvizLogo from "./provider-icons/finviz.png";
+import googleLogo from "./provider-icons/google.ico";
+import stockAnalysisLogo from "./provider-icons/stockanalysis.png";
+import stocktwitsLogo from "./provider-icons/stocktwits.png";
+import tradingViewLogo from "./provider-icons/tradingview.ico";
+import yahooLogo from "./provider-icons/yahoo.png";
+
 type Session = "regular" | "afterhours" | "premarket";
 
 export type Stock = {
   ticker: string;
+  exchange?: string | null;
   name: string;
   price: number;
   day_change_pct: number | null;
@@ -67,17 +76,54 @@ type Column = {
   render: (stock: Stock) => ReactNode;
 };
 
-function TickerChartLink({ ticker }: { ticker: string }) {
+const exchanges: Record<string, { google: string; tradingView: string }> = {
+  NASDAQ: { google: "NASDAQ", tradingView: "NASDAQ" },
+  NYSE: { google: "NYSE", tradingView: "NYSE" },
+  AMEX: { google: "NYSEAMERICAN", tradingView: "AMEX" },
+  ARCA: { google: "NYSEARCA", tradingView: "AMEX" },
+  BATS: { google: "BATS", tradingView: "CBOE" },
+  OTC: { google: "OTCMKTS", tradingView: "OTC" },
+};
+
+const exchangeAliases: Record<string, string> = {
+  NMS: "NASDAQ", NGM: "NASDAQ", NCM: "NASDAQ", NAS: "NASDAQ",
+  NYQ: "NYSE", ASE: "AMEX", NYSEAMERICAN: "AMEX", PCX: "ARCA", NYSEARCA: "ARCA",
+  BTS: "BATS", PNK: "OTC", OTCMKTS: "OTC",
+};
+
+function TickerLinks({ ticker, exchange }: Pick<Stock, "ticker" | "exchange">) {
+  const market = exchange?.replace(/\s/g, "").toUpperCase() ?? "";
+  const listing = exchanges[exchangeAliases[market] ?? market];
+  const symbol = encodeURIComponent(ticker.replace(/\./g, "-"));
+  const classSymbol = ticker.replace(/-/g, ".");
+  const links = [
+    { name: "Yahoo Finance", icon: yahooLogo, href: `https://finance.yahoo.com/quote/${symbol}/` },
+    { name: "Google Finance", icon: googleLogo, href: listing
+      ? `https://www.google.com/finance/quote/${encodeURIComponent(`${classSymbol}:${listing.google}`)}?hl=en`
+      : `https://www.google.com/search?q=${encodeURIComponent(`${ticker} stock Google Finance`)}` },
+    { name: "Benzinga", icon: benzingaLogo, href: `https://www.benzinga.com/quote/${symbol}` },
+    { name: "Stock Analysis", icon: stockAnalysisLogo,
+      href: `https://stockanalysis.com/stocks/${encodeURIComponent(classSymbol.toLowerCase())}/` },
+    { name: "Stocktwits", icon: stocktwitsLogo, href: `https://stocktwits.com/symbol/${encodeURIComponent(classSymbol)}` },
+    { name: "Finviz", icon: finvizLogo, href: `https://finviz.com/stock?t=${symbol}` },
+    { name: "TradingView", icon: tradingViewLogo, href:
+      `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(listing ? `${listing.tradingView}:${classSymbol}` : classSymbol)}` },
+  ];
   return (
-    <a className="stock-symbol" href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(ticker)}`}
-      target="_blank" rel="noopener noreferrer" aria-label={`Open ${ticker} chart on TradingView in a new tab`}>
-      {ticker}
-    </a>
+    <span className="stock-heading">
+      <span className="stock-symbol">{ticker}</span>
+      {links.map(({ name, icon, href }) => (
+        <a key={name} className="stock-provider" href={href} target="_blank" rel="noopener noreferrer"
+          aria-label={`${ticker} on ${name} (opens in a new tab)`} title={name}>
+          <img src={icon} alt="" width={15} height={15} />
+        </a>
+      ))}
+    </span>
   );
 }
 
 const stockColumns = {
-  ticker: { label: "Symbol", text: true, render: (stock) => <TickerChartLink ticker={stock.ticker} /> },
+  ticker: { label: "Symbol", text: true, render: (stock) => <TickerLinks {...stock} /> },
   name: { label: "Name", text: true, render: (stock) => stock.name },
   price: { label: "Price", render: (stock) => formatPrice(stock.price) },
   day_change_pct: { label: "Session change", render: (stock) => (
@@ -260,7 +306,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                     <tr className="stock-detail-row">
                       <td colSpan={visibleColumns.length}>
                         <div className="stock-details" id={detailsId}>
-                          <h3 className="detail-company"><TickerChartLink ticker={stock.ticker} /> <span>{stock.name}</span></h3>
+                          <h3 className="detail-company"><strong className="stock-symbol">{stock.ticker}</strong> <span>{stock.name}</span></h3>
                           {views.slice(1).map(({ label, columns }) => (
                             <section className="detail-group" key={label}>
                               <h3>{label}</h3>

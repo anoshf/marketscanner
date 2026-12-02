@@ -150,7 +150,7 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     const change = number("change_abs");
     delayed ||= typeof values.update_mode === "string" && values.update_mode.startsWith("delayed");
     const stock: Stock = {
-      ticker, name: typeof values.description === "string" ? values.description : ticker,
+      ticker, exchange: row.s.split(":")[0], name: typeof values.description === "string" ? values.description : ticker,
       price, day_change_pct: gain, session, checked_at: checkedAt, volume, average_volume: average,
       rel_volume: relative, free_float: float, turnover_pct: turnover, market_cap: number("market_cap_basic"),
       regular_change_pct: number("change"), regular_change: change,

@@ -24,3 +24,11 @@ npm --prefix web run package
 
 Packaging requires Node.js and the `zip` command. The releases need only a web browser and access to TradingView.
 # marketscanner
+
+## GitHub Pages
+
+The browser-only app is published at [anoshf.github.io/ms/](https://anoshf.github.io/ms/).
+The `anoshf/ms` Pages repository calls [the deployment workflow](.github/workflows/deploy.yml) in this repository to build the latest `main`. Run **Deploy Momentum Scanner** from the Actions tab in `anoshf/ms` to redeploy after a source update.
+
+The local Python scanners read Slack delivery credentials from the `SLACK_WEBHOOK_URL` environment variable.
+In `v2`, set `SMS_RECIPIENT` and `EMAIL_RECIPIENT` to enable the respective channels alongside their provider credentials.

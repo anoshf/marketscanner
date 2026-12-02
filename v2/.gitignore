@@ -1,0 +1,8 @@
+node_modules/
+dist/
+web/dist/
+web/tsconfig.tsbuildinfo
+config.json
+config.json.tmp
+.slack-alerts.sqlite3*
+__pycache__/
