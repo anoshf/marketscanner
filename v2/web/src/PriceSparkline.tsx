@@ -28,7 +28,7 @@ const histories = new Map<string, Point[]>();
 const seeds = new Map<string, { request: Promise<Point[]>; expires: number }>();
 
 async function fetchHistory(ticker: string): Promise<ChartData> {
-  const response = await fetch(`/api/history?symbol=${encodeURIComponent(ticker)}`, { signal: AbortSignal.timeout(10_000) });
+  const response = await fetch(`/api/history?symbol=${encodeURIComponent(ticker)}`, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error("Price history unavailable.");
   return response.json();
 }

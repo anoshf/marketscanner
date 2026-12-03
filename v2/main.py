@@ -203,16 +203,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._send_json(snapshot)
         elif endpoint == "/api/history":
             ticker = parse_qs(path.query).get("symbol", [""])[0].upper()
-            if not re.fullmatch(r"[A-Z0-9.-]{1,12}", ticker):
+            if not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,11}", ticker):
                 self._send_json({"error": "Invalid stock symbol."}, status=400)
                 return
             try:
-                response = requests.get(
-                    f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
-                    params={"interval": "5m", "range": "1d", "includePrePost": "true"}, timeout=8,
-                )
-                response.raise_for_status()
-                self._send_json(response.json())
+                self._send_json(fetch_price_history(ticker))
             except (requests.RequestException, ValueError):
                 self._send_json({"error": "Price history unavailable."}, status=502)
         elif endpoint == "/api/news":
@@ -273,6 +268,19 @@ def _json_safe(value):
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
     return value
+
+
+def fetch_price_history(ticker):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+    params = {"interval": "5m", "range": "1d", "includePrePost": "true"}
+    try:
+        response = requests.get(url, params=params, timeout=5)
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError):
+        response = requests.get(f"https://r.jina.ai/{url}", params=params, timeout=8)
+        response.raise_for_status()
+        return json.loads(response.text.split("Markdown Content:", 1)[-1].strip())
 
 
 def start_dashboard_server():
