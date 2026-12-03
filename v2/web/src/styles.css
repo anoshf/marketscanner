@@ -169,3 +169,20 @@ td { padding: 10px 12px; border-top: 1px solid #eff2f6; color: #45536b; font-siz
   .auto-refresh { padding-top: 0; }
   .settings-panel { padding-right: 14px; padding-left: 14px; }
 }
+
+.ticker-tools { display: inline-flex; gap: 2px; align-items: center; flex: none; }
+.ticker-tools button { border: 0; background: transparent; color: #486083; cursor: pointer; }
+.ticker-fire { display: inline-flex; color: #b74916; }
+.ticker-snow { display: inline-flex; color: #1563a4; }
+.ticker-copy-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.stock-news { grid-column: 1 / -1; }
+.stock-news ul { display: grid; gap: 12px; padding: 0; margin: 10px 0; list-style: none; }
+.stock-news li { padding-bottom: 8px; border-bottom: 1px solid #e3e9f4; }
+.stock-news p { margin: 4px 0; line-height: 1.4; }
+.stock-news a { color: #1849b5; }
+.stock-news li a { margin-left: 12px; }
+.stock-news nav { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
+
+.price-sparkline { width: 56px; height: 22px; flex: none; color: #62748c; }
+.price-sparkline[data-direction="rising"] { color: #087b5b; }
+.price-sparkline[data-direction="falling"] { color: #b33345; }

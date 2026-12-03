@@ -11,7 +11,9 @@ import tradingViewLogo from "./provider-icons/tradingview.ico";
 import webullLogo from "./provider-icons/webull.png";
 import yahooLogo from "./provider-icons/yahoo.png";
 
-type Session = "regular" | "afterhours" | "premarket";
+import { NewsSignal, StockNews, TickerTools } from "./stockNews";
+
+type Session = "regular" | "afterhours" | "premarket" | "overnight";
 
 export type Stock = {
   ticker: string;
@@ -57,19 +59,19 @@ const numberFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }
 const compactFormat = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
 
 const priceFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-const formatPrice = (value: number | null | undefined) => value == null ? "—" : `$${priceFormat.format(value)}`;
-const formatVolume = (value: number | null | undefined) => value == null ? "—" : compactFormat.format(value);
+const formatPrice = (value: number | null | undefined) => value == null ? "Unavailable" : `$${priceFormat.format(value)}`;
+const formatVolume = (value: number | null | undefined) => value == null ? "Unavailable" : compactFormat.format(value);
 
 function Change({ value, suffix = "%" }: { value?: number | null; suffix?: string }) {
-  if (value == null) return <>—</>;
+  if (value == null) return <>Unavailable</>;
   return <span className={value >= 0 ? "positive" : "negative"}>
     {value > 0 ? "+" : ""}{suffix === "%" ? numberFormat.format(value) : priceFormat.format(value)}{suffix}
   </span>;
 }
 
-const sessionLabels = { regular: "Regular hours", afterhours: "After hours", premarket: "Premarket" };
-const formatPercent = (value: number | null | undefined) => value == null ? "—" : `${numberFormat.format(value)}%`;
-const formatTime = (value: string | undefined) => value ? new Date(value).toLocaleTimeString() : "—";
+const sessionLabels = { regular: "Regular hours", afterhours: "After hours", premarket: "Premarket", overnight: "Overnight" };
+const formatPercent = (value: number | null | undefined) => value == null ? "Unavailable" : `${numberFormat.format(value)}%`;
+const formatTime = (value: string | undefined) => value ? new Date(value).toLocaleTimeString() : "Unavailable";
 
 type Column = {
   label: string;
@@ -92,7 +94,7 @@ const exchangeAliases: Record<string, string> = {
   BTS: "BATS", PNK: "OTC", OTCMKTS: "OTC",
 };
 
-function TickerLinks({ ticker, exchange }: Pick<Stock, "ticker" | "exchange">) {
+function TickerLinks({ ticker, name, exchange, day_change_pct, session, price, checked_at, matched_at }: Stock) {
   const market = exchange?.replace(/\s/g, "").toUpperCase() ?? "";
   const listing = exchanges[exchangeAliases[market] ?? market];
   const symbol = encodeURIComponent(ticker.replace(/\./g, "-"));
@@ -119,7 +121,8 @@ function TickerLinks({ ticker, exchange }: Pick<Stock, "ticker" | "exchange">) {
   ];
   return (
     <span className="stock-heading">
-      <span className="stock-symbol">{ticker}</span>
+      <TickerTools ticker={ticker} name={name} exchange={exchange} gain={day_change_pct}
+        session={session} price={price} checkedAt={matched_at ?? checked_at} />
       {links.map(({ name, icon, href }) => (
         <a key={name} className="stock-provider" href={href} target="_blank" rel="noopener noreferrer"
           aria-label={`${ticker} on ${name} (opens in a new tab)`} title={name}>
@@ -150,12 +153,12 @@ const stockColumns = {
   afterhours_price: { label: "After-hours price", render: (stock) => formatPrice(stock.afterhours_price) },
   volume: { label: "Volume", render: (stock) => formatVolume(stock.volume) },
   avg_vol_3m: { label: "Avg volume (3M)", render: (stock) => formatVolume(stock.avg_vol_3m ?? stock.average_volume) },
-  rel_volume: { label: "Relative volume", render: (stock) => stock.rel_volume == null ? "—" : `${numberFormat.format(stock.rel_volume)}x` },
+  rel_volume: { label: "Relative volume", render: (stock) => stock.rel_volume == null ? "Unavailable" : `${numberFormat.format(stock.rel_volume)}x` },
   turnover_pct: { label: "Turnover", render: (stock) => formatPercent(stock.turnover_pct) },
   free_float: { label: "Free float", render: (stock) => formatVolume(stock.free_float) },
-  market_cap: { label: "Market cap", render: (stock) => stock.market_cap == null ? "—" : `$${formatVolume(stock.market_cap)}` },
-  bounced_off: { label: "Support bounce", text: true, render: (stock) => stock.bounced_off ?? (stock.support_checked ? "No bounce" : "Unverified") },
-  has_catalyst: { label: "Catalyst", render: (stock) => stock.has_catalyst == null ? "Unverified" : stock.has_catalyst ? "Detected" : "None found" },
+  market_cap: { label: "Market cap", render: (stock) => stock.market_cap == null ? "Unavailable" : `$${formatVolume(stock.market_cap)}` },
+  bounced_off: { label: "Support bounce", text: true, render: (stock) => stock.bounced_off ?? (stock.support_checked ? "No bounce" : "Unavailable") },
+  has_catalyst: { label: "Catalyst", render: (stock) => <NewsSignal ticker={stock.ticker} exchange={stock.exchange} legacy={stock.has_catalyst} /> },
   matched_at: { label: "Last matched", render: (stock) => formatTime(stock.matched_at ?? stock.checked_at) },
 } satisfies Partial<Record<keyof Stock, Column>>;
 
@@ -326,9 +329,9 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                                   </div>
                                 ))}
                               </dl>
-                              {label === "Signals" && stock.catalyst_headline && <p className="detail-news">{stock.catalyst_headline}</p>}
                             </section>
                           ))}
+                          <StockNews ticker={stock.ticker} exchange={stock.exchange} />
                         </div>
                       </td>
                     </tr>

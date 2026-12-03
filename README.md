@@ -12,7 +12,11 @@ The React app fetches US stock screener snapshots directly from TradingView, app
 
 The mobile packages also run in the browser. You can host either ZIP on its own URL path. The app shell can reopen offline after a successful online load. Quotes and new scans need an internet connection.
 
-Scans run on the weekday schedule from 4 a.m. to 8 p.m. Eastern, subject to available provider snapshots. The app checks up to 100 price-and-gain candidates per scan. Quotes may be delayed. The regular-hours support signal uses TradingView’s five-minute bar and session or weekly lows. During extended hours, disable the support filter to allow full matches. News catalysts are unverified.
+Scans follow the US market schedule from Sunday at 8 p.m. through Friday at 8 p.m. Eastern, subject to provider coverage. Overnight prices and volume come from Finsuba, with TradingView supplying regular-session prices and fundamentals. The browser reads public overnight pages and headline feeds through Jina Reader. Quotes may be delayed, and some quotes lack trade timestamps or fundamentals. The browser support signal uses regular-hours five-minute bars. Turn off the support filter to allow full matches during sessions without support bars.
+
+Fire and snowflake badges require a recent ticker headline describing a news-linked move in the direction of the reported session change. Open a ticker’s details to read recent headlines and follow their publisher links.
+
+Sparklines show recent prices for the current session. The chart loads available five-minute history during premarket, regular trading, and after-hours. Overnight charts use prices observed while the scanner is open.
 
 ## Develop or rebuild
 

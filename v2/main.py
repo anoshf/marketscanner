@@ -14,7 +14,7 @@ from datetime import datetime, time as clock_time, timezone, timedelta
 from email.message import EmailMessage
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 import requests
 import numpy as np
@@ -180,7 +180,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(WEB_DIST_PATH), **kwargs)
 
     def do_GET(self):
-        endpoint = urlparse(self.path).path
+        path = urlparse(self.path)
+        endpoint = path.path
         if endpoint == "/api/config":
             self._send_json({
                 "config": current_configuration(),
@@ -200,6 +201,34 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     "alert_delivery": alert_delivery.copy(),
                 }
             self._send_json(snapshot)
+        elif endpoint == "/api/history":
+            ticker = parse_qs(path.query).get("symbol", [""])[0].upper()
+            if not re.fullmatch(r"[A-Z0-9.-]{1,12}", ticker):
+                self._send_json({"error": "Invalid stock symbol."}, status=400)
+                return
+            try:
+                response = requests.get(
+                    f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+                    params={"interval": "5m", "range": "1d", "includePrePost": "true"}, timeout=8,
+                )
+                response.raise_for_status()
+                self._send_json(response.json())
+            except (requests.RequestException, ValueError):
+                self._send_json({"error": "Price history unavailable."}, status=502)
+        elif endpoint == "/api/news":
+            symbol = parse_qs(path.query).get("symbol", [""])[0].upper()
+            if not re.fullmatch(r"(?:[A-Z0-9]{1,12}:)?[A-Z0-9.-]{1,12}", symbol):
+                self._send_json({"error": "Invalid stock symbol."}, status=400)
+                return
+            try:
+                response = requests.get(
+                    "https://news-headlines.tradingview.com/v2/view/headlines/symbol",
+                    params={"client": "web", "lang": "en", "symbol": symbol}, timeout=10,
+                )
+                response.raise_for_status()
+                self._send_json(response.json())
+            except (requests.RequestException, ValueError):
+                self._send_json({"error": "News feed unavailable."}, status=502)
         elif endpoint.startswith("/api/"):
             self._send_json({"error": "Not found."}, status=404)
         else:
@@ -267,6 +296,8 @@ def market_session(now):
     if weekday < 5:
         if clock < OVERNIGHT_CLOSE:
             return "overnight"
+        if clock < REGULAR_OPEN:
+            return "premarket"
         if REGULAR_OPEN <= clock < REGULAR_CLOSE:
             return "regular"
         if REGULAR_CLOSE <= clock < AFTER_HOURS_CLOSE:
@@ -280,6 +311,8 @@ def fetch_candidate_tickers(session="regular"):
     lists = ["gainers", "active", "losers"]
     if session == "afterhours":
         lists = ["afterhours/gainers", "afterhours/losers", *lists]
+    elif session == "premarket":
+        lists = ["premarket/gainers", "premarket/losers"]
     tickers = {}
     for path in lists:
         try:
@@ -325,6 +358,7 @@ def fetch_overnight_quotes():
                 continue
             if price <= 0 or not all(math.isfinite(value) for value in (price, gain, shares)):
                 continue
+            shares = round(shares)
             symbol = ticker.get_text(strip=True)
             quotes.setdefault(symbol, {
                 "ticker": symbol,
@@ -347,11 +381,14 @@ def fetch_mover_quotes(session, trading_date, include_losers):
     """Read session-aligned quotes in bulk without Yahoo minute bars."""
     if session == "afterhours":
         gain_key, price_key, date_key = "postmarketChangePercent", "postmarketPrice", "postmarketDate"
+    elif session == "premarket":
+        gain_key, price_key, date_key = "premarketChangePercent", "premarketPrice", "premarketDate"
     else:
         gain_key, price_key, date_key = "change", "price", "priceDate"
     columns = [
         "s", "n", "price", "priceDate", "change", "close", "open", "high", "low",
-        "volume", "averageVolume", "float", "sharesOut", "marketCap", "exchange",
+        "volume", "averageVolume", "float", "sharesOut", "marketCap", "exchange", "premarketVolume",
+        "postmarketPrice", "postmarketChangePercent",
     ]
     params = {
         "type": "s", "m": gain_key, "i": "stock-movers", "cn": 100,
@@ -382,8 +419,8 @@ def fetch_mover_quotes(session, trading_date, include_losers):
                 continue
             if price <= 0:
                 continue
-            regular = row if row.get("priceDate") == trading_date.isoformat() else {}
-            volume = regular.get("volume")
+            regular = row
+            volume = {"premarket": row.get("premarketVolume"), "regular": regular.get("volume")}.get(session)
             average_volume = row.get("averageVolume")
             shares = row.get("sharesOut") or row.get("float")
             prior_close, regular_price = regular.get("close"), regular.get("price")
@@ -400,10 +437,53 @@ def fetch_mover_quotes(session, trading_date, include_losers):
                 "high": regular.get("high"), "low": regular.get("low"),
                 "regular_change_pct": regular.get("change"),
                 "regular_change": regular_price - prior_close if regular_price is not None and prior_close is not None else None,
-                "afterhours_change_pct": gain if session == "afterhours" else None,
-                "afterhours_price": price if session == "afterhours" else None,
+                "afterhours_change_pct": row.get("postmarketChangePercent"),
+                "afterhours_price": row.get("postmarketPrice"),
             }
     return list(quotes.values())
+
+
+def enrich_quotes(quotes):
+    if not quotes:
+        return quotes
+    symbols = list(dict.fromkeys(quote["ticker"].replace("-", ".") for quote in quotes))
+    fields = {
+        "name": None, "close": None, "change_abs": "regular_change", "change": "regular_change_pct",
+        "open": "open", "high": "high", "low": "low", "postmarket_close": "afterhours_price",
+        "postmarket_change": "afterhours_change_pct", "float_shares_outstanding": "free_float",
+        "market_cap_basic": "market_cap", "average_volume_90d_calc": "average_volume",
+        "total_shares_outstanding_fundamental": "shares_outstanding", "postmarket_volume": None,
+    }
+    try:
+        response = requests.post("https://scanner.tradingview.com/america/scan", json={
+            "columns": list(fields),
+            "filter": [{"left": "is_primary", "operation": "equal", "right": True},
+                       {"left": "name", "operation": "in_range", "right": symbols}],
+            "range": [0, len(symbols)],
+        }, timeout=8)
+        response.raise_for_status()
+        rows = {str(row["d"][0]).replace(".", "-"): row for row in response.json()["data"]}
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        return quotes
+    for quote in quotes:
+        row = rows.get(quote["ticker"].replace(".", "-"))
+        if not row:
+            continue
+        values = dict(zip(fields, row["d"]))
+        quote["exchange"] = row["s"].split(":")[0]
+        for field, target in fields.items():
+            if target and quote.get(target) is None:
+                quote[target] = values.get(field)
+        if quote.get("prior_close") is None and values.get("close") is not None and values.get("change_abs") is not None:
+            quote["prior_close"] = values["close"] - values["change_abs"]
+        if quote["session"] == "afterhours":
+            quote["volume"] = values.get("postmarket_volume")
+        volume = quote.get("volume")
+        average = quote.get("average_volume")
+        shares = quote.get("shares_outstanding") or quote.get("free_float")
+        quote["rel_volume"] = volume / average if volume is not None and average else None
+        quote["turnover_pct"] = volume / shares * 100 if volume is not None and shares else None
+    return quotes
 
 
 def filter_price_gain(quotes, config):
@@ -420,19 +500,17 @@ def filter_price_gain(quotes, config):
 
 
 def scan_overnight(config):
-    quotes = fetch_overnight_quotes()
-    note = "Overnight leaderboard snapshots have no quote timestamps. Slack alerts are unavailable for overnight."
+    quotes = enrich_quotes(fetch_overnight_quotes())
+    note = "Overnight leaderboard snapshots have no trade timestamps. Regular prices and fundamentals are supplemented by TradingView when available. Slack alerts are unavailable overnight."
     disabled = config["DISABLED_SETTINGS"]
-    unavailable_filters = {
-        "MIN_REL_VOLUME": "relative volume",
-        "MAX_FREE_FLOAT": "free float",
-        "MIN_TURNOVER_PCT": "turnover",
-        "SUPPORT_TOLERANCE_PCT": "support bounce",
-    }
-    missing = [label for key, label in unavailable_filters.items() if key not in disabled]
-    if missing:
-        return quotes, [], f"Overnight data cannot evaluate {', '.join(missing)}. {note}"
-    hits = filter_price_gain(quotes, config)
+    if "SUPPORT_TOLERANCE_PCT" not in disabled:
+        return quotes, [], f"Overnight support bars are unavailable. {note}"
+    hits = [
+        quote for quote in filter_price_gain(quotes, config)
+        if ("MIN_REL_VOLUME" in disabled or (quote.get("rel_volume") is not None and quote["rel_volume"] >= config["MIN_REL_VOLUME"]))
+        and ("MAX_FREE_FLOAT" in disabled or (quote.get("free_float") and quote["free_float"] < config["MAX_FREE_FLOAT"]))
+        and ("MIN_TURNOVER_PCT" in disabled or (quote.get("turnover_pct") is not None and quote["turnover_pct"] >= config["MIN_TURNOVER_PCT"]))
+    ]
     if not quotes:
         note = f"No overnight quotes were returned. {note}"
     return quotes, hits, note
@@ -516,7 +594,7 @@ def analyze_ticker(symbol, config=None, scan_time=None):
     require_bounce = "SUPPORT_TOLERANCE_PCT" not in disabled
     scan_time = scan_time or datetime.now(MARKET_TIMEZONE)
     session = market_session(scan_time)
-    if session not in {"regular", "afterhours"}:
+    if session not in {"premarket", "regular", "afterhours"}:
         return None
     tk = yf.Ticker(symbol)
     try:
@@ -540,9 +618,10 @@ def analyze_ticker(symbol, config=None, scan_time=None):
         return None
     today_intra = intra_df[intra_df.index.date == latest_date]
     bar_times = today_intra.index.time
+    premarket_intra = today_intra[(bar_times >= OVERNIGHT_CLOSE) & (bar_times < REGULAR_OPEN)]
     regular_intra = today_intra[(bar_times >= REGULAR_OPEN) & (bar_times < REGULAR_CLOSE)]
     afterhours_intra = today_intra[(bar_times >= REGULAR_CLOSE) & (bar_times < AFTER_HOURS_CLOSE)]
-    session_intra = afterhours_intra if session == "afterhours" else regular_intra
+    session_intra = {"premarket": premarket_intra, "regular": regular_intra, "afterhours": afterhours_intra}[session]
     if len(session_intra) < (6 if require_bounce else 1):
         return None
 
@@ -572,13 +651,13 @@ def analyze_ticker(symbol, config=None, scan_time=None):
     resistance_5d = float(last_5d_bars["High"].max())
 
     # Show regular-session OHLC when available.
-    quote_bars = regular_intra if not regular_intra.empty else session_intra
-    today_open = float(quote_bars["Open"].iloc[0])
+    quote_bars = regular_intra if not regular_intra.empty else completed_days.tail(1)
+    today_open = float(quote_bars["Open"].iloc[0]) if not quote_bars.empty else np.nan
     today_high = float(quote_bars["High"].max())
     today_low = float(quote_bars["Low"].min())
-    today_support = today_low
-    today_resistance = today_high
-    today_volume = float(today_intra["Volume"].sum())
+    today_support = float(session_intra["Low"].min())
+    today_resistance = float(session_intra["High"].max())
+    today_volume = float(session_intra["Volume"].sum())
     if "MIN_VOLUME" not in disabled and (
         not math.isfinite(today_volume) or today_volume < config["MIN_VOLUME"]
     ):
@@ -924,7 +1003,7 @@ def run_scanner(startup_output=None):
             include_losers = "MIN_DAY_CHANGE_PCT" in disabled
             quote_key = (session, session_date, include_losers)
             if quote_key != quote_cache_key or time.monotonic() >= quote_cache_until:
-                mover_quotes = fetch_mover_quotes(session, session_date, include_losers)
+                mover_quotes = enrich_quotes(fetch_mover_quotes(session, session_date, include_losers))
                 quote_cache_key = quote_key
                 quote_cache_until = time.monotonic() + 30
             price_gain_rows = filter_price_gain(mover_quotes, config)
@@ -958,8 +1037,15 @@ def run_scanner(startup_output=None):
             continue
 
         completed_at = datetime.now().astimezone().isoformat()
+        quote_details = {quote["ticker"]: quote for quote in price_gain_rows}
         for hit in scored_hits:
-            session_hits[hit["ticker"]] = {**hit, "matched_at": completed_at}
+            detail = dict(hit)
+            for key, value in quote_details.get(hit["ticker"], {}).items():
+                if detail.get(key) is None or (isinstance(detail[key], float) and not math.isfinite(detail[key])):
+                    detail[key] = value
+            if session != "overnight":
+                detail["support_checked"] = True
+            session_hits[hit["ticker"]] = {**detail, "matched_at": completed_at}
         # Attach signals from the current analysis only, so cached quotes never imply a fresh signal.
         scanned = {hit["ticker"]: hit for hit in scored_hits}
         price_gain_rows = [

@@ -1,4 +1,5 @@
 import type { ScanResults, Stock } from "./StockResults";
+import { reader } from "./reader";
 
 export const defaults = {
   MIN_PRICE: 2,
@@ -66,7 +67,10 @@ export function marketClock(now: Date) {
   const date = Object.fromEntries(eastern.formatToParts(now).map(({ type, value }) => [type, value]));
   const minute = Number(date.hour) * 60 + Number(date.minute);
   let session: Session | "paused" = "paused";
-  if (date.weekday !== "Sat" && date.weekday !== "Sun") {
+  const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+  if ((weekdays.includes(date.weekday) && minute < 240)
+    || (["Sun", "Mon", "Tue", "Wed", "Thu"].includes(date.weekday) && minute >= 1200)) return "overnight";
+  if (weekdays.includes(date.weekday)) {
     if (minute >= 240 && minute < 570) session = "premarket";
     if (minute >= 570 && minute < 960) session = "regular";
     if (minute >= 960 && minute < 1200) session = "afterhours";
@@ -85,46 +89,88 @@ type Column = typeof columns[number];
 type ScreenerRow = { s: string; d: unknown[] };
 const finite = (value: unknown): number | null => typeof value === "number" && Number.isFinite(value) ? value : null;
 
+type OvernightQuote = { ticker: string; name: string; price: number; gain: number; volume: number };
+
+function quoteNumber(text: string) {
+  const match = text.trim().replace(/[$,%]/g, "").replace(/−/g, "-").match(/^([+-]?\d+(?:\.\d+)?)([KMB])?$/);
+  if (!match) return NaN;
+  const scale = { K: 1_000, M: 1_000_000, B: 1_000_000_000 };
+  return Number(match[1]) * (scale[match[2] as keyof typeof scale] ?? 1);
+}
+
+async function overnightQuotes(signal: AbortSignal) {
+  const boards = await Promise.allSettled(["gainers", "losers", "most-active"].map(async ranking => {
+    const url = `https://www.finsuba.com/us-stocks/leaderboards/overnight-${ranking}-today/`;
+    const html = await reader(url, signal, true, true);
+    const page = new DOMParser().parseFromString(html, "text/html");
+    const headers = [...page.querySelectorAll(".leaderboardHeaderRow > div")].map(cell => cell.textContent?.trim());
+    if (!headers.includes("Price") || !headers.includes("Volume") || !headers.includes("Change %"))
+      throw new Error("Unexpected overnight leaderboard format.");
+    return [...page.querySelectorAll(".leaderboardRow")].flatMap(row => {
+      const ticker = row.querySelector(".leaderboardTicker")?.textContent?.trim();
+      const cells = [...row.children].map(cell => cell.textContent?.trim() || "");
+      const price = quoteNumber(cells[headers.indexOf("Price")] ?? "");
+      const gain = quoteNumber(cells[headers.indexOf("Change %")] ?? "");
+      const volume = Math.round(quoteNumber(cells[headers.indexOf("Volume")] ?? ""));
+      if (!ticker || price <= 0 || ![price, gain, volume].every(Number.isFinite)) return [];
+      return [{ ticker, price, gain, volume, name: row.querySelector(".leaderboardName")?.textContent?.trim() || ticker }];
+    });
+  }));
+  if (signal.aborted) throw signal.reason;
+  if (boards.every(board => board.status === "rejected")) throw new Error("The overnight data feed is unavailable.");
+  const quotes = new Map<string, OvernightQuote>();
+  for (const board of boards) {
+    if (board.status === "fulfilled") for (const quote of board.value) quotes.set(quote.ticker.replace(/\./g, "-"), quote);
+  }
+  return quotes;
+}
+
+async function screener(body: object, signal: AbortSignal): Promise<ScreenerRow[]> {
+  const response = await fetch("https://scanner.tradingview.com/america/scan", {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ columns, ...body }),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  });
+  if (!response.ok) throw new Error(`TradingView returned HTTP ${response.status}.`);
+  const result = await response.json();
+  if (!Array.isArray(result.data)) throw new Error("TradingView returned an unexpected response.");
+  return result.data;
+}
+
 export async function scanMarket(config: Config, now: Date, signal: AbortSignal): Promise<ScanResults> {
   const session = marketClock(now);
   if (session === "paused") {
-    return { stocks: [], last_scan: null, session, scan_note: "TradingView coverage runs from 4 a.m. to 8 p.m. Eastern on weekdays." };
+    return { stocks: [], last_scan: null, session, scan_note: "US stock scanning resumes Sunday at 8 p.m. Eastern." };
   }
 
   const enabled = (key: NumericSetting) => !config.DISABLED_SETTINGS.includes(key);
   const gainField = session === "regular" ? "change" : session === "premarket" ? "premarket_change" : "postmarket_change";
   const priceField = session === "regular" ? "close" : session === "premarket" ? "premarket_close" : "postmarket_close";
-  const filters = [
-    { left: "is_primary", operation: "equal", right: true },
-    { left: priceField, operation: "greater", right: 0 },
-  ] as { left: string; operation: string; right: number | boolean }[];
-  if (enabled("MIN_PRICE")) filters.push({ left: priceField, operation: "egreater", right: config.MIN_PRICE });
-  if (enabled("MAX_PRICE")) filters.push({ left: priceField, operation: "eless", right: config.MAX_PRICE });
-  if (enabled("MIN_DAY_CHANGE_PCT")) filters.push({ left: gainField, operation: "egreater", right: config.MIN_DAY_CHANGE_PCT });
-
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal.addEventListener("abort", abort, { once: true });
-  if (signal.aborted) abort();
-  const timeout = window.setTimeout(abort, 15_000);
+  const volumeField = session === "regular" ? "volume" : session === "premarket" ? "premarket_volume" : "postmarket_volume";
   let rows: ScreenerRow[];
-  try {
-    const response = await fetch("https://scanner.tradingview.com/america/scan", {
-      method: "POST",
-      headers: { "Content-Type": "text/plain" },
-      body: JSON.stringify({
-        columns, filter: filters, range: [0, 100],
-        sort: { sortBy: enabled("MIN_DAY_CHANGE_PCT") ? gainField : "volume", sortOrder: "desc" },
-      }),
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error(`TradingView returned HTTP ${response.status}.`);
-    const body = await response.json();
-    if (!Array.isArray(body.data)) throw new Error("TradingView returned an unexpected response.");
-    rows = body.data;
-  } finally {
-    window.clearTimeout(timeout);
-    signal.removeEventListener("abort", abort);
+  const overnight = session === "overnight" ? await overnightQuotes(signal) : null;
+  if (overnight) {
+    const names = [...overnight.values()].map(({ ticker }) => ticker.replace(/-/g, "."));
+    const details = names.length ? await screener({
+      filter: [{ left: "is_primary", operation: "equal", right: true }, { left: "name", operation: "in_range", right: names }],
+      range: [0, names.length],
+    }, signal).catch(() => []) : [];
+    const byTicker = new Map(details.map(row => [String(row.d[0]).replace(/\./g, "-"), row]));
+    rows = [...overnight].map(([key, quote]) => byTicker.get(key) ?? { s: quote.ticker, d: [quote.ticker, quote.name] });
+  } else {
+    const filters: { left: string; operation: string; right: number | boolean }[] = [
+      { left: "is_primary", operation: "equal", right: true },
+      { left: priceField, operation: "greater", right: 0 },
+    ];
+    if (enabled("MIN_PRICE")) filters.push({ left: priceField, operation: "egreater", right: config.MIN_PRICE });
+    if (enabled("MAX_PRICE")) filters.push({ left: priceField, operation: "eless", right: config.MAX_PRICE });
+    if (enabled("MIN_DAY_CHANGE_PCT")) filters.push({ left: gainField, operation: "egreater", right: config.MIN_DAY_CHANGE_PCT });
+    if (enabled("MIN_VOLUME")) filters.push({ left: volumeField, operation: "egreater", right: config.MIN_VOLUME });
+    rows = await screener({
+      filter: filters, range: [0, 100],
+      sort: { sortBy: enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField, sortOrder: "desc" },
+    }, signal);
   }
 
   const checkedAt = new Date().toISOString();
@@ -136,13 +182,14 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     const values = Object.fromEntries(columns.map((key, index) => [key, row.d[index]]));
     const number = (key: Column) => finite(values[key]);
     const ticker = typeof values.name === "string" ? values.name : row.s.slice(row.s.lastIndexOf(":") + 1);
-    const price = number(priceField);
-    const gain = number(gainField);
+    const overnightQuote = overnight?.get(ticker.replace(/\./g, "-"));
+    const price = overnightQuote?.price ?? number(priceField);
+    const gain = overnightQuote?.gain ?? number(gainField);
     if (price === null || price <= 0 || (enabled("MIN_PRICE") && price < config.MIN_PRICE)
       || (enabled("MAX_PRICE") && price > config.MAX_PRICE)
       || (enabled("MIN_DAY_CHANGE_PCT") && (gain === null || gain < config.MIN_DAY_CHANGE_PCT))) continue;
 
-    const volume = number(session === "regular" ? "volume" : session === "premarket" ? "premarket_volume" : "postmarket_volume");
+    const volume = overnightQuote?.volume ?? number(volumeField);
     if (enabled("MIN_VOLUME") && (volume === null || volume < config.MIN_VOLUME)) continue;
     const average = number("average_volume_90d_calc");
     const float = number("float_shares_outstanding");
@@ -158,13 +205,15 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
         .find(([, level]) => level !== null && level > 0 && Math.abs(recentLow - level) / level <= config.SUPPORT_TOLERANCE_PCT)
       : undefined;
     const close = number("close");
-    const change = number("change_abs");
+    const regularGain = number("change");
+    const change = number("change_abs") ?? (close !== null && regularGain !== null && regularGain > -100
+      ? close - close / (1 + regularGain / 100) : null);
     delayed ||= typeof values.update_mode === "string" && values.update_mode.startsWith("delayed");
     const stock: Stock = {
-      ticker, exchange: row.s.split(":")[0], name: typeof values.description === "string" ? values.description : ticker,
+      ticker, exchange: row.s.includes(":") ? row.s.split(":")[0] : null, name: typeof values.description === "string" ? values.description : ticker,
       price, day_change_pct: gain, session, checked_at: checkedAt, volume, average_volume: average,
       rel_volume: relative, free_float: float, turnover_pct: turnover, market_cap: number("market_cap_basic"),
-      regular_change_pct: number("change"), regular_change: change,
+      regular_change_pct: regularGain, regular_change: change,
       prior_close: close !== null && change !== null ? close - change : null,
       open: number("open"), high: number("high"), low: number("low"),
       afterhours_price: number("postmarket_close"), afterhours_change_pct: number("postmarket_change"),
@@ -177,12 +226,14 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     if (enabled("SUPPORT_TOLERANCE_PCT") && !support) continue;
     stocks.push({ ...stock, matched_at: checkedAt });
   }
-  const note = session === "regular"
+  const note = session === "overnight"
+    ? "Overnight leaderboard snapshots have no trade timestamps or support bars. Regular prices and fundamentals come from TradingView when available."
+    : session === "regular"
     ? "Support uses the current five-minute bar and session or weekly lows."
     : "Support bounce data is unavailable in extended hours. Turn off that filter to see full matches.";
   return {
     stocks, last_scan: checkedAt, session, candidate_count: priceGain.length,
     match_count: stocks.length, price_gain_rows: priceGain,
-    scan_note: `TradingView screener snapshots. ${delayed ? "Some quotes are delayed. " : ""}${note}`,
+    scan_note: `${delayed ? "Some quotes are delayed. " : ""}${note}`,
   };
 }
