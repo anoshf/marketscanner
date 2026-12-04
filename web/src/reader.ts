@@ -1,4 +1,4 @@
-type ReadSlot = { ready: () => void; signal?: AbortSignal; urgent: boolean };
+type ReadSlot = { ready: () => void; signal?: AbortSignal; priority: () => number };
 const waiting: ReadSlot[] = [];
 let startTimer: ReturnType<typeof setTimeout> | undefined;
 let lastStart = -Infinity;
@@ -7,18 +7,18 @@ function scheduleRead() {
   if (startTimer || !waiting.length) return;
   startTimer = setTimeout(() => {
     startTimer = undefined;
-    const priority = waiting.findIndex(slot => slot.urgent);
-    const [slot] = waiting.splice(priority < 0 ? 0 : priority, 1);
+    waiting.sort((a, b) => b.priority() - a.priority());
+    const slot = waiting.shift()!;
     if (!slot.signal?.aborted) lastStart = Date.now();
     slot.ready();
     scheduleRead();
   }, Math.max(0, 3_250 - (Date.now() - lastStart)));
 }
 
-export async function reader(url: string, signal?: AbortSignal, html = false, urgent = false) {
+export async function reader(url: string, signal?: AbortSignal, html = false, priority: boolean | (() => number) = false) {
   signal?.throwIfAborted();
   await new Promise<void>(ready => {
-    waiting.push({ ready, signal, urgent });
+    waiting.push({ ready, signal, priority: typeof priority === "function" ? priority : () => priority ? Infinity : -Infinity });
     scheduleRead();
   });
   signal?.throwIfAborted();

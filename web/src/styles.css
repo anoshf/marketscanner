@@ -97,15 +97,16 @@ h1 { margin-bottom: 7px; color: #17233b; font-family: Manrope, sans-serif; font-
 .stock-search input { min-width: 0; width: 100%; padding: 6px 0; border: 0; outline: none; color: #20304c; background: none; font-size: 12px; }
 .table-scroll { overflow-x: auto; container-type: inline-size; }
 .stocks-panel table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; font-variant-numeric: tabular-nums; }
+.overview-table th[data-numeric="true"], .overview-table td[data-numeric="true"] { text-align: right; }
+.overview-table .stock-column { border-right: 1px solid #eff2f6; }
 thead { background: #f8f9fc; }
 th { padding: 9px 12px; color: #61708a; font-size: 10px; font-weight: 700; white-space: nowrap; }
 .sort-button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 0; border: 0; background: transparent; color: inherit; cursor: pointer; }
 .sort-button:hover, .sort-button[data-active="true"] { color: #2857d5; }
-.stock-sort { display: flex; gap: 10px; }
 th:first-child, td:first-child { padding-left: 22px; }
 td { padding: 10px 12px; border-top: 1px solid #eff2f6; color: #45536b; font-size: 12px; white-space: nowrap; }
 .stock-column { position: sticky; left: 0; z-index: 1; background: #f8f9fc; }
-.stock-row .stock-column { min-width: 142px; border-top: 1px solid #eff2f6; background: #fff; }
+.stock-row .stock-column { border-top: 1px solid #eff2f6; background: #fff; }
 .stock-row:nth-child(even) > *, .stock-row:nth-child(even) .stock-column { background: #fafbfe; }
 .stock-row:hover > *, .stock-row[data-expanded="true"] > *, .stock-row:hover .stock-column, .stock-row[data-expanded="true"] .stock-column { background: #f0f5ff; }
 .stock-cell { display: flex; align-items: center; gap: 6px; }
@@ -113,17 +114,15 @@ td { padding: 10px 12px; border-top: 1px solid #eff2f6; color: #45536b; font-siz
 .stock-expand:hover { background: #e6edfb; }
 .stock-expand svg { flex: none; transition: transform .15s; }
 .stock-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
-.stock-identity { display: grid; gap: 2px; }
-.stock-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; max-width: clamp(155px, 48vw, 280px); }
 .stock-symbol { color: #20304c; font-size: 13px; font-weight: 700; margin-right: 3px; }
 .stock-provider { display: grid; place-items: center; flex: none; width: 24px; height: 24px; border-radius: 4px; }
 .stock-provider:hover, .stock-provider:focus-visible { background: #e6edfb; }
 .stock-provider img { display: block; object-fit: contain; }
-.stock-name { max-width: clamp(84px, 15vw, 170px); overflow: hidden; color: #637087; font-size: 11px; font-weight: 400; text-overflow: ellipsis; }
 .session-name { margin-top: 2px; color: #637087; font-size: 10px; }
 .stock-detail-row td:first-child { padding: 0; white-space: normal; background: #f7f9fe; }
 .stock-details { position: sticky; left: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; width: 100cqw; padding: 12px; }
-.detail-company { grid-column: 1 / -1; margin: 0; color: #20304c; font-size: 13px; }
+.detail-actions { display: inline-flex; align-items: center; gap: 3px; }
+.detail-company { margin: 0; color: #20304c; font-size: 13px; }
 .detail-company span { margin-left: 6px; color: #637087; font-weight: 400; }
 .detail-group { min-width: 0; padding: 11px 12px; border: 1px solid #e3e9f4; border-radius: 8px; background: #fff; }
 .detail-group h3 { margin: 0 0 8px; color: #20304c; font-size: 12px; }
@@ -168,7 +167,7 @@ td { padding: 10px 12px; border-top: 1px solid #eff2f6; color: #45536b; font-siz
   .settings-panel { padding-right: 14px; padding-left: 14px; }
 }
 
-.ticker-tools { display: inline-flex; gap: 2px; align-items: center; flex: none; }
+.ticker-tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
 .ticker-tools button { border: 0; background: transparent; color: #486083; cursor: pointer; }
 .ticker-fire { display: inline-flex; color: #b74916; }
 .ticker-snow { display: inline-flex; color: #1563a4; }

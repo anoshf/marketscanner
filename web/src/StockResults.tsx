@@ -1,17 +1,11 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronsUpDown, Search } from "lucide-react";
 
-import benzingaLogo from "./provider-icons/benzinga.png";
-import finvizLogo from "./provider-icons/finviz.png";
 import googleLogo from "./provider-icons/google.ico";
-import ibkrLogo from "./provider-icons/ibkr.ico";
 import stockAnalysisLogo from "./provider-icons/stockanalysis.png";
-import stocktwitsLogo from "./provider-icons/stocktwits.png";
 import tradingViewLogo from "./provider-icons/tradingview.ico";
-import webullLogo from "./provider-icons/webull.png";
-import yahooLogo from "./provider-icons/yahoo.png";
 
-import { NewsSignal, StockNews, TickerTools } from "./stockNews";
+import { googleFinanceUrl, normalizeExchange, NewsSignal, StockNews, TickerTools } from "./stockNews";
 
 type Session = "regular" | "afterhours" | "premarket" | "overnight";
 
@@ -28,6 +22,14 @@ export type Stock = {
   afterhours_change_pct?: number | null;
   volume?: number | null;
   market_cap?: number | null;
+  sector?: string | null;
+  analyst_rating?: string | null;
+  ema_20?: number | null;
+  rsi_14?: number | null;
+  pe_ttm?: number | null;
+  eps_diluted_ttm?: number | null;
+  eps_diluted_growth_pct?: number | null;
+  dividend_yield_pct?: number | null;
   open?: number | null;
   high?: number | null;
   low?: number | null;
@@ -63,7 +65,7 @@ const formatPrice = (value: number | null | undefined) => value == null ? "Unava
 const formatVolume = (value: number | null | undefined) => value == null ? "Unavailable" : compactFormat.format(value);
 
 function Change({ value, suffix = "%" }: { value?: number | null; suffix?: string }) {
-  if (value == null) return <>Unavailable</>;
+  if (value == null) return "Unavailable";
   return <span className={value >= 0 ? "positive" : "negative"}>
     {value > 0 ? "+" : ""}{suffix === "%" ? numberFormat.format(value) : priceFormat.format(value)}{suffix}
   </span>;
@@ -79,67 +81,40 @@ type Column = {
   render: (stock: Stock) => ReactNode;
 };
 
-const exchanges: Record<string, { google: string; tradingView: string; webull: string }> = {
-  NASDAQ: { google: "NASDAQ", tradingView: "NASDAQ", webull: "nasdaq" },
-  NYSE: { google: "NYSE", tradingView: "NYSE", webull: "nyse" },
-  AMEX: { google: "NYSEAMERICAN", tradingView: "AMEX", webull: "amex" },
-  ARCA: { google: "NYSEARCA", tradingView: "AMEX", webull: "nysearca" },
-  BATS: { google: "BATS", tradingView: "CBOE", webull: "bats" },
-  OTC: { google: "OTCMKTS", tradingView: "OTC", webull: "otcmkts" },
-};
+const tradingViewExchanges: Record<string, string> = { ARCA: "AMEX", BATS: "CBOE" };
 
-const exchangeAliases: Record<string, string> = {
-  NMS: "NASDAQ", NGM: "NASDAQ", NCM: "NASDAQ", NAS: "NASDAQ",
-  NYQ: "NYSE", ASE: "AMEX", NYSEAMERICAN: "AMEX", PCX: "ARCA", NYSEARCA: "ARCA",
-  BTS: "BATS", PNK: "OTC", OTCMKTS: "OTC",
-};
-
-function TickerLinks({ ticker, name, exchange, day_change_pct, session, price, checked_at, matched_at }: Stock) {
-  const market = exchange?.replace(/\s/g, "").toUpperCase() ?? "";
-  const listing = exchanges[exchangeAliases[market] ?? market];
-  const symbol = encodeURIComponent(ticker.replace(/\./g, "-"));
+function ExpandedStockHeader({ ticker, name, exchange, day_change_pct, session, price, checked_at, matched_at, turnover_pct }: Stock) {
+  const market = normalizeExchange(exchange);
+  const listing = tradingViewExchanges[market] ?? market;
   const classSymbol = ticker.replace(/-/g, ".");
-  const webullTicker = encodeURIComponent(ticker.toLowerCase().replace(/\./g, "-"));
-  const ibkrTicker = encodeURIComponent(classSymbol.replace(/\./g, " "));
   const links = [
-    { name: "Webull", icon: webullLogo, href: listing
-      ? `https://www.webull.com/quote/${listing.webull}-${webullTicker}`
-      : `https://www.google.com/search?q=${encodeURIComponent(`site:webull.com/quote/ "${ticker}"`)}` },
-    { name: "Interactive Brokers", icon: ibkrLogo,
-      href: `https://www.interactivebrokers.com/en/trading/products-exchanges.php#/products/${ibkrTicker}?product=STK&region=US` },
-    { name: "Yahoo Finance", icon: yahooLogo, href: `https://finance.yahoo.com/quote/${symbol}/` },
-    { name: "Google Finance", icon: googleLogo, href: listing
-      ? `https://www.google.com/finance/quote/${encodeURIComponent(`${classSymbol}:${listing.google}`)}?hl=en`
-      : `https://www.google.com/search?q=${encodeURIComponent(`${ticker} stock Google Finance`)}` },
-    { name: "Benzinga", icon: benzingaLogo, href: `https://www.benzinga.com/quote/${symbol}` },
+    { name: "Google Finance", icon: googleLogo, href: googleFinanceUrl(ticker, exchange) },
     { name: "Stock Analysis", icon: stockAnalysisLogo,
       href: `https://stockanalysis.com/stocks/${encodeURIComponent(classSymbol.toLowerCase())}/` },
-    { name: "Stocktwits", icon: stocktwitsLogo, href: `https://stocktwits.com/symbol/${encodeURIComponent(classSymbol)}` },
-    { name: "Finviz", icon: finvizLogo, href: `https://finviz.com/stock?t=${symbol}` },
     { name: "TradingView", icon: tradingViewLogo, href:
-      `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(listing ? `${listing.tradingView}:${classSymbol}` : classSymbol)}` },
+      `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(listing ? `${listing}:${classSymbol}` : classSymbol)}` },
   ];
   return (
-    <span className="stock-heading">
-      <TickerTools ticker={ticker} name={name} exchange={exchange} gain={day_change_pct}
-        session={session} price={price} checkedAt={matched_at ?? checked_at} />
+    <TickerTools ticker={ticker} name={name} exchange={exchange} gain={day_change_pct}
+      session={session} price={price} turnover={turnover_pct} checkedAt={matched_at ?? checked_at}>
       {links.map(({ name, icon, href }) => (
         <a key={name} className="stock-provider" href={href} target="_blank" rel="noopener noreferrer"
           aria-label={`${ticker} on ${name} (opens in a new tab)`} title={name}>
           <img src={icon} alt="" width={15} height={15} />
         </a>
       ))}
-    </span>
+    </TickerTools>
   );
 }
 
+const formatNumber = (value: number | null | undefined) => value == null ? "Unavailable" : numberFormat.format(value);
+
 const stockColumns = {
-  ticker: { label: "Symbol", text: true, render: (stock) => <TickerLinks {...stock} /> },
-  name: { label: "Name", text: true, render: (stock) => stock.name },
+  ticker: { label: "Symbol", text: true, render: (stock) => <span className="stock-symbol">{stock.ticker}</span> },
   price: { label: "Price", render: (stock) => formatPrice(stock.price) },
   day_change_pct: { label: "Session change", render: (stock) => (
     <>
-      <Change value={stock.day_change_pct} />
+      {stock.day_change_pct == null ? <span aria-label="Unavailable">—</span> : <Change value={stock.day_change_pct} />}
       {stock.session && <div className="session-name">{sessionLabels[stock.session]}</div>}
     </>
   ) },
@@ -157,19 +132,41 @@ const stockColumns = {
   turnover_pct: { label: "Turnover", render: (stock) => formatPercent(stock.turnover_pct) },
   free_float: { label: "Free float", render: (stock) => formatVolume(stock.free_float) },
   market_cap: { label: "Market cap", render: (stock) => stock.market_cap == null ? "Unavailable" : `$${formatVolume(stock.market_cap)}` },
+  pe_ttm: { label: "P/E", render: (stock) => formatNumber(stock.pe_ttm) },
+  eps_diluted_ttm: { label: "Diluted EPS (TTM)", render: (stock) => formatPrice(stock.eps_diluted_ttm) },
+  eps_diluted_growth_pct: { label: "Diluted EPS growth (TTM YoY)", render: (stock) => <Change value={stock.eps_diluted_growth_pct} /> },
+  dividend_yield_pct: { label: "Dividend yield (TTM)", render: (stock) => formatPercent(stock.dividend_yield_pct) },
+  sector: { label: "Sector", text: true, render: (stock) => stock.sector ?? "Unavailable" },
+  analyst_rating: { label: "Analyst rating", text: true, render: (stock) => stock.analyst_rating || "No rating" },
+  ema_20: { label: "Daily EMA (20)", render: (stock) => formatPrice(stock.ema_20) },
+  rsi_14: { label: "Daily RSI (14)", render: (stock) => formatNumber(stock.rsi_14) },
   bounced_off: { label: "Support bounce", text: true, render: (stock) => stock.bounced_off ?? (stock.support_checked ? "No bounce" : "Unavailable") },
-  has_catalyst: { label: "Catalyst", render: (stock) => <NewsSignal ticker={stock.ticker} exchange={stock.exchange} legacy={stock.has_catalyst} /> },
+  has_catalyst: { label: "Catalyst", render: (stock) => <NewsSignal ticker={stock.ticker} exchange={stock.exchange} legacy={stock.has_catalyst} turnover={stock.turnover_pct} /> },
   matched_at: { label: "Last matched", render: (stock) => formatTime(stock.matched_at ?? stock.checked_at) },
 } satisfies Partial<Record<keyof Stock, Column>>;
 
 type ColumnKey = keyof typeof stockColumns;
 
-const views: { label: string; columns: ColumnKey[] }[] = [
-  { label: "Overview", columns: ["price", "day_change_pct", "volume", "rel_volume", "matched_at"] },
+function renderCell(stock: Stock, key: ColumnKey, compact: boolean) {
+  const value = stockColumns[key].render(stock);
+  return compact && value === "Unavailable" ? <span aria-label="Unavailable">—</span> : value;
+}
+
+const detailViews: { label: string; columns: ColumnKey[] }[] = [
   { label: "Prices", columns: ["price", "prior_close", "open", "high", "low", "regular_change"] },
   { label: "Sessions", columns: ["regular_change_pct", "day_change_pct", "afterhours_change_pct", "afterhours_price"] },
   { label: "Volume & float", columns: ["volume", "avg_vol_3m", "rel_volume", "turnover_pct", "free_float", "market_cap"] },
   { label: "Signals", columns: ["bounced_off", "has_catalyst", "matched_at"] },
+];
+
+const overviewLead: ColumnKey[] = [
+  "day_change_pct", "price", "volume", "rel_volume", "turnover_pct", "has_catalyst",
+  "free_float", "market_cap", "sector", "analyst_rating", "avg_vol_3m",
+  "pe_ttm", "eps_diluted_ttm", "eps_diluted_growth_pct", "dividend_yield_pct", "ema_20", "rsi_14",
+];
+const views = [
+  { label: "Overview", columns: [...new Set([...overviewLead, ...detailViews.flatMap(({ columns }) => columns)])] },
+  ...detailViews,
 ];
 
 export default function StockResults({ scan }: { scan: ScanResults }) {
@@ -187,7 +184,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: ColumnKey; direction: "ascending" | "descending" }>({
-    key: "day_change_pct",
+    key: "turnover_pct",
     direction: "descending",
   });
   const visibleColumns: ColumnKey[] = ["ticker", ...views[view].columns];
@@ -223,13 +220,18 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
   )).sort((a, b) => {
     const left = sortValue(a, sort.key);
     const right = sortValue(b, sort.key);
+    let comparison = 0;
     if (left == null || right == null) {
-      return left == null ? (right == null ? a.ticker.localeCompare(b.ticker) : 1) : -1;
+      if (left != null) return -1;
+      if (right != null) return 1;
+    } else {
+      comparison = typeof left === "string" && typeof right === "string"
+        ? left.localeCompare(right)
+        : Number(left) - Number(right);
     }
-    const comparison = typeof left === "string" && typeof right === "string"
-      ? left.localeCompare(right)
-      : Number(left) - Number(right);
-    return comparison * (sort.direction === "ascending" ? 1 : -1) || a.ticker.localeCompare(b.ticker);
+    const sessionChange = sort.key === "turnover_pct"
+      ? (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity) : 0;
+    return comparison * (sort.direction === "ascending" ? 1 : -1) || sessionChange || a.ticker.localeCompare(b.ticker);
   });
 
   return (
@@ -263,7 +265,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
           {views.map(({ label, columns }, index) => (
             <button key={label} type="button" aria-pressed={index === view} onClick={() => {
               setView(index);
-              if (sort.key !== "ticker" && sort.key !== "name" && !columns.includes(sort.key)) {
+              if (sort.key !== "ticker" && !columns.includes(sort.key)) {
                 const first: Column = stockColumns[columns[0]];
                 setSort({ key: columns[0], direction: first.text ? "ascending" : "descending" });
               }
@@ -276,15 +278,15 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
             onChange={(event) => setQuery(event.target.value)} />
         </label>
       </div>
-      <div className="table-scroll">
-        <table>
+      <div className="table-scroll" tabIndex={0} role="region" aria-label={`${views[view].label} stock results`}>
+        <table className={view === 0 ? "overview-table" : undefined}>
           <thead>
             <tr>
-              <th scope="col" className="stock-column" aria-sort={sort.key === "ticker" || sort.key === "name" ? sort.direction : undefined}>
-                <div className="stock-sort">{sortButton("ticker")}{sortButton("name")}</div>
+              <th scope="col" className="stock-column" aria-sort={sort.key === "ticker" ? sort.direction : undefined}>
+                {sortButton("ticker")}
               </th>
               {views[view].columns.map((key) => (
-                <th key={key} scope="col" aria-sort={sort.key === key ? sort.direction : undefined}>
+                <th key={key} scope="col" data-numeric={!("text" in stockColumns[key])} aria-sort={sort.key === key ? sort.direction : undefined}>
                   {sortButton(key)}
                 </th>
               ))}
@@ -305,20 +307,21 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                           onClick={() => setExpanded(isExpanded ? null : stock.ticker)}>
                           <ChevronDown size={14} aria-hidden />
                         </button>
-                        <span className="stock-identity">
-                          {stockColumns.ticker.render(stock)}
-                          <span className="stock-name" title={stock.name}>{stock.name}</span>
-                        </span>
+                        {stockColumns.ticker.render(stock)}
                       </div>
                     </th>
-                    {visibleColumns.slice(1).map((key) => <td key={key}>{stockColumns[key].render(stock)}</td>)}
+                    {views[view].columns.map((key) => (
+                      <td key={key} data-numeric={!("text" in stockColumns[key])}>
+                        {renderCell(stock, key, view === 0)}
+                      </td>
+                    ))}
                   </tr>
                   {isExpanded && (
                     <tr className="stock-detail-row">
                       <td colSpan={visibleColumns.length}>
                         <div className="stock-details" id={detailsId}>
-                          <h3 className="detail-company"><strong className="stock-symbol">{stock.ticker}</strong> <span>{stock.name}</span></h3>
-                          {views.slice(1).map(({ label, columns }) => (
+                          <ExpandedStockHeader {...stock} />
+                          {detailViews.map(({ label, columns }) => (
                             <section className="detail-group" key={label}>
                               <h3>{label}</h3>
                               <dl>
@@ -331,7 +334,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                               </dl>
                             </section>
                           ))}
-                          <StockNews ticker={stock.ticker} exchange={stock.exchange} />
+                          <StockNews ticker={stock.ticker} exchange={stock.exchange} turnover={stock.turnover_pct} />
                         </div>
                       </td>
                     </tr>

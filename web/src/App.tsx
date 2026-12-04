@@ -21,7 +21,7 @@ const settings: Setting[] = [
   { key: "MAX_FREE_FLOAT", label: "Maximum free float (millions)", description: "Shares available to trade. Enter 2.5 for 2.5 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_TURNOVER_PCT", label: "Minimum turnover", description: "Minimum share turnover (%)", step: 0.1 },
   { key: "SUPPORT_TOLERANCE_PCT", label: "Support tolerance", description: "Requires a regular-hours bounce near a session or weekly low. 0.015 means 1.5%.", step: 0.001 },
-  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 60 seconds when off.", step: 1 },
+  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 15 seconds when off.", step: 1 },
 ];
 
 function App() {

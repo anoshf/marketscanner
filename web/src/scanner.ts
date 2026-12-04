@@ -10,7 +10,7 @@ export const defaults = {
   MAX_FREE_FLOAT: 20_000_000,
   MIN_TURNOVER_PCT: 20,
   SUPPORT_TOLERANCE_PCT: 0.015,
-  SCAN_INTERVAL_SEC: 60,
+  SCAN_INTERVAL_SEC: 15,
 };
 
 export type NumericSetting = keyof typeof defaults;
@@ -84,6 +84,8 @@ const columns = [
   "open", "high", "low", "postmarket_close", "postmarket_change", "premarket_close", "premarket_change",
   "change|5", "low|5", "low|1W", "change_abs", "postmarket_volume", "premarket_volume",
   "update_mode",
+  "sector", "AnalystRating.tr", "EMA20", "RSI", "price_earnings_ttm",
+  "earnings_per_share_diluted_ttm", "earnings_per_share_diluted_yoy_growth_ttm", "dividends_yield_current",
 ] as const;
 type Column = typeof columns[number];
 type ScreenerRow = { s: string; d: unknown[] };
@@ -213,6 +215,14 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
       ticker, exchange: row.s.includes(":") ? row.s.split(":")[0] : null, name: typeof values.description === "string" ? values.description : ticker,
       price, day_change_pct: gain, session, checked_at: checkedAt, volume, average_volume: average,
       rel_volume: relative, free_float: float, turnover_pct: turnover, market_cap: number("market_cap_basic"),
+      sector: typeof values.sector === "string" ? values.sector : null,
+      analyst_rating: typeof values["AnalystRating.tr"] === "string" ? values["AnalystRating.tr"] : null,
+      ema_20: number("EMA20"),
+      rsi_14: number("RSI"),
+      pe_ttm: number("price_earnings_ttm"),
+      eps_diluted_ttm: number("earnings_per_share_diluted_ttm"),
+      eps_diluted_growth_pct: number("earnings_per_share_diluted_yoy_growth_ttm"),
+      dividend_yield_pct: number("dividends_yield_current"),
       regular_change_pct: regularGain, regular_change: change,
       prior_close: close !== null && change !== null ? close - change : null,
       open: number("open"), high: number("high"), low: number("low"),

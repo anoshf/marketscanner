@@ -35,7 +35,7 @@ MIN_REL_VOLUME = 5.0            # Over 5x average relative volume
 MAX_FREE_FLOAT = 20_000_000     # Float < 20M shares
 MIN_TURNOVER_PCT = 20.0         # High turnover % threshold
 SUPPORT_TOLERANCE_PCT = 0.015   # Within 1.5% of lower support line
-SCAN_INTERVAL_SEC = 60          # Run scan every 60 seconds
+SCAN_INTERVAL_SEC = 15          # Seconds between scans by default
 
 # Optional minimum time between alerts for a ticker on different trading dates.
 ALERT_COOLDOWN_SEC = 1800
@@ -451,6 +451,18 @@ def fetch_mover_quotes(session, trading_date, include_losers):
     return list(quotes.values())
 
 
+OVERVIEW_FIELDS = {
+    "sector": "sector",
+    "AnalystRating.tr": "analyst_rating",
+    "EMA20": "ema_20",
+    "RSI": "rsi_14",
+    "price_earnings_ttm": "pe_ttm",
+    "earnings_per_share_diluted_ttm": "eps_diluted_ttm",
+    "earnings_per_share_diluted_yoy_growth_ttm": "eps_diluted_growth_pct",
+    "dividends_yield_current": "dividend_yield_pct",
+}
+
+
 def enrich_quotes(quotes):
     if not quotes:
         return quotes
@@ -461,6 +473,7 @@ def enrich_quotes(quotes):
         "postmarket_change": "afterhours_change_pct", "float_shares_outstanding": "free_float",
         "market_cap_basic": "market_cap", "average_volume_90d_calc": "average_volume",
         "total_shares_outstanding_fundamental": "shares_outstanding", "postmarket_volume": None,
+        **OVERVIEW_FIELDS,
     }
     try:
         response = requests.post("https://scanner.tradingview.com/america/scan", json={
@@ -1006,21 +1019,23 @@ def run_scanner(startup_output=None):
         if session == "overnight":
             candidates, scored_hits, scan_note = scan_overnight(config)
             price_gain_rows = filter_price_gain(candidates, config)
-            interval = max(interval, 60)
         else:
             include_losers = "MIN_DAY_CHANGE_PCT" in disabled
             quote_key = (session, session_date, include_losers)
             if quote_key != quote_cache_key or time.monotonic() >= quote_cache_until:
                 mover_quotes = enrich_quotes(fetch_mover_quotes(session, session_date, include_losers))
                 quote_cache_key = quote_key
-                quote_cache_until = time.monotonic() + 30
+                quote_cache_until = time.monotonic() + interval
             price_gain_rows = filter_price_gain(mover_quotes, config)
             scored_hits = []
             scan_note = None
             candidates = list(dict.fromkeys(quote["ticker"] for quote in mover_quotes))
             if time.monotonic() >= yahoo_retry_at:
                 candidates = list(dict.fromkeys([
-                    *(row["ticker"] for row in price_gain_rows),
+                    *(row["ticker"] for row in sorted(price_gain_rows, key=lambda row: (
+                        row["turnover_pct"] if row["turnover_pct"] is not None else -math.inf,
+                        row["day_change_pct"],
+                    ), reverse=True)),
                     *fetch_candidate_tickers(session),
                     *candidates,
                 ]))
@@ -1046,6 +1061,13 @@ def run_scanner(startup_output=None):
 
         completed_at = datetime.now().astimezone().isoformat()
         quote_details = {quote["ticker"]: quote for quote in price_gain_rows}
+        missing_quotes = [
+            {"ticker": hit["ticker"], "session": session}
+            for hit in scored_hits
+            if hit["ticker"] not in quote_details
+        ]
+        for quote in enrich_quotes(missing_quotes):
+            quote_details[quote["ticker"]] = {key: quote.get(key) for key in OVERVIEW_FIELDS.values()}
         for hit in scored_hits:
             detail = dict(hit)
             for key, value in quote_details.get(hit["ticker"], {}).items():
