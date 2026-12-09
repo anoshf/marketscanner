@@ -40,7 +40,7 @@ The mobile packages also run in the browser and register a service worker so the
 ## GitHub Pages
 
 The browser-only app is published at [anoshf.github.io/scanner/](https://anoshf.github.io/scanner/).
-[The deployment workflow](.github/workflows/deploy.yml) in `anoshf/scanner` builds the latest `main` from `web/` on push to `main`, or when you run **Deploy Momentum Scanner** manually from the Actions tab.
+The `anoshf/scanner` Pages repository calls [the deployment workflow](.github/workflows/deploy.yml) in `anoshf/marketscanner` to build the latest `main` from `web/`. Run **Deploy Momentum Scanner** from the Actions tab in `anoshf/scanner` to redeploy after a source update.
 
 ## Develop or rebuild (web)
 
