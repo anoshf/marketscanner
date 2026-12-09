@@ -1,6 +1,9 @@
 name: Deploy Momentum Scanner
 
 on:
+  push:
+    branches: [main]
+  workflow_dispatch:
   workflow_call:
 
 permissions:
@@ -8,13 +11,17 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
-          repository: anoshf/marketscanner
+          repository: anoshf/scanner
           ref: main
           persist-credentials: false
       - uses: actions/setup-node@v5
