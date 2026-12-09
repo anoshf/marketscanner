@@ -4,7 +4,7 @@ import { reader } from "./reader";
 export const defaults = {
   MIN_PRICE: 2,
   MAX_PRICE: 20,
-  MIN_DAY_CHANGE_PCT: 15,
+  MIN_DAY_CHANGE_PCT: 10,
   MIN_VOLUME: 1_000_000,
   MIN_REL_VOLUME: 5,
   MAX_FREE_FLOAT: 20_000_000,
@@ -13,12 +13,13 @@ export const defaults = {
   SCAN_INTERVAL_SEC: 15,
 };
 
+export type ScanTab = "turnover" | "gainers" | "dipped";
 export type NumericSetting = keyof typeof defaults;
 const numericSettings = Object.keys(defaults) as NumericSetting[];
 export type Config = typeof defaults & { DISABLED_SETTINGS: NumericSetting[] };
 
 const initial: Config = {
-  ...defaults, MIN_PRICE: 1, MAX_PRICE: 1500,
+  ...defaults, MIN_PRICE: 2, MAX_PRICE: 1500,
   DISABLED_SETTINGS: [],
 };
 export const settingsKey = "momentum-scanner-settings-v1";
@@ -83,6 +84,8 @@ const columns = [
   "float_shares_outstanding", "total_shares_outstanding_fundamental", "market_cap_basic",
   "open", "high", "low", "postmarket_close", "postmarket_change", "premarket_close", "premarket_change",
   "change|5", "low|5", "low|1W", "change_abs", "postmarket_volume", "premarket_volume",
+  "premarket_open", "premarket_high", "premarket_low", "postmarket_open", "postmarket_high", "postmarket_low",
+  "change|1", "open|1", "close|1", "high|1", "low|1", "MACD.macd", "MACD.signal",
   "update_mode",
   "sector", "AnalystRating.tr", "EMA20", "RSI", "price_earnings_ttm",
   "earnings_per_share_diluted_ttm", "earnings_per_share_diluted_yoy_growth_ttm", "dividends_yield_current",
@@ -127,6 +130,41 @@ async function overnightQuotes(signal: AbortSignal) {
   return quotes;
 }
 
+type TickPoint = { time: number; price: number };
+const sessionTicks = new Map<string, TickPoint[]>();
+
+function recordTick(session: Session, ticker: string, price: number, nowMs: number) {
+  const key = `${session}:${ticker}`;
+  const cutoff = nowMs - 15 * 60_000;
+  const ticks = (sessionTicks.get(key) ?? []).filter((point) => point.time >= cutoff);
+  if (!ticks.length || ticks[ticks.length - 1].price !== price || nowMs - ticks[ticks.length - 1].time >= 10_000) {
+    ticks.push({ time: nowMs, price });
+  }
+  if (sessionTicks.size > 2000) sessionTicks.delete(sessionTicks.keys().next().value!);
+  sessionTicks.set(key, ticks);
+  return ticks;
+}
+
+function deriveTickSignals(ticks: TickPoint[], nowMs: number) {
+  const window5m = ticks.filter((point) => point.time >= nowMs - 5 * 60_000);
+  const trend5m = window5m.length >= 2 && window5m[window5m.length - 1].price !== window5m[0].price
+    ? window5m[window5m.length - 1].price - window5m[0].price
+    : null;
+  const trend5mPct = window5m.length >= 2 && window5m[0].price > 0
+    ? ((window5m[window5m.length - 1].price - window5m[0].price) / window5m[0].price) * 100
+    : null;
+  const minPrice = ticks.length ? Math.min(...ticks.map((point) => point.price)) : null;
+  const byMinute = new Map<number, { open: number; close: number }>();
+  for (const point of ticks) {
+    const bucket = Math.floor(point.time / 60_000);
+    const bar = byMinute.get(bucket);
+    if (!bar) byMinute.set(bucket, { open: point.price, close: point.price });
+    else bar.close = point.price;
+  }
+  const bars1m = [...byMinute.entries()].sort((a, b) => a[0] - b[0]).map(([, bar]) => bar);
+  return { trend5m, trend5mPct, minPrice, bars1m };
+}
+
 async function screener(body: object, signal: AbortSignal): Promise<ScreenerRow[]> {
   const response = await fetch("https://scanner.tradingview.com/america/scan", {
     method: "POST",
@@ -140,7 +178,7 @@ async function screener(body: object, signal: AbortSignal): Promise<ScreenerRow[
   return result.data;
 }
 
-export async function scanMarket(config: Config, now: Date, signal: AbortSignal): Promise<ScanResults> {
+export async function scanMarket(config: Config, now: Date, signal: AbortSignal, tab: ScanTab = "turnover"): Promise<ScanResults> {
   const session = marketClock(now);
   if (session === "paused") {
     return { stocks: [], last_scan: null, session, scan_note: "US stock scanning resumes Sunday at 8 p.m. Eastern." };
@@ -165,17 +203,22 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
       { left: "is_primary", operation: "equal", right: true },
       { left: priceField, operation: "greater", right: 0 },
     ];
-    if (enabled("MIN_PRICE")) filters.push({ left: priceField, operation: "egreater", right: config.MIN_PRICE });
-    if (enabled("MAX_PRICE")) filters.push({ left: priceField, operation: "eless", right: config.MAX_PRICE });
+    const minPrice = tab === "turnover" ? (enabled("MIN_PRICE") ? config.MIN_PRICE : 0) : 2;
+    const maxPrice = tab === "turnover" ? (enabled("MAX_PRICE") ? config.MAX_PRICE : 0) : 1500;
+    if (minPrice > 0) filters.push({ left: priceField, operation: "egreater", right: minPrice });
+    if (maxPrice > 0) filters.push({ left: priceField, operation: "eless", right: maxPrice });
     if (enabled("MIN_DAY_CHANGE_PCT")) filters.push({ left: gainField, operation: "egreater", right: config.MIN_DAY_CHANGE_PCT });
     if (enabled("MIN_VOLUME")) filters.push({ left: volumeField, operation: "egreater", right: config.MIN_VOLUME });
+    const sortBy = tab === "turnover" ? (enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField) : gainField;
     rows = await screener({
       filter: filters, range: [0, 100],
-      sort: { sortBy: enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField, sortOrder: "desc" },
+      sort: { sortBy, sortOrder: "desc" },
     }, signal);
   }
 
-  const checkedAt = new Date().toISOString();
+  const checkedAtDate = new Date();
+  const checkedAtMs = checkedAtDate.getTime();
+  const checkedAt = checkedAtDate.toISOString();
   const stocks: Stock[] = [];
   const priceGain: Stock[] = [];
   let delayed = false;
@@ -187,12 +230,15 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     const overnightQuote = overnight?.get(ticker.replace(/\./g, "-"));
     const price = overnightQuote?.price ?? number(priceField);
     const gain = overnightQuote?.gain ?? number(gainField);
-    if (price === null || price <= 0 || (enabled("MIN_PRICE") && price < config.MIN_PRICE)
-      || (enabled("MAX_PRICE") && price > config.MAX_PRICE)
+    const minPrice = tab === "turnover" ? (enabled("MIN_PRICE") ? config.MIN_PRICE : 0) : 2;
+    const maxPrice = tab === "turnover" ? (enabled("MAX_PRICE") ? config.MAX_PRICE : Infinity) : 1500;
+    if (price === null || price <= 0 || price < minPrice || price > maxPrice
       || (enabled("MIN_DAY_CHANGE_PCT") && (gain === null || gain < config.MIN_DAY_CHANGE_PCT))) continue;
 
     const volume = overnightQuote?.volume ?? number(volumeField);
     if (enabled("MIN_VOLUME") && (volume === null || volume < config.MIN_VOLUME)) continue;
+    const ticks = recordTick(session, ticker, price, checkedAtMs);
+    const { trend5m, trend5mPct, minPrice: tickMinPrice, bars1m } = deriveTickSignals(ticks, checkedAtMs);
     const average = number("average_volume_90d_calc");
     const float = number("float_shares_outstanding");
     const shares = number("total_shares_outstanding_fundamental") || float;
@@ -201,11 +247,38 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     const floatTurnover = volume !== null && float ? volume / float * 100 : null;
     const recentLow = number("low|5");
     const change5 = number("change|5");
+    const sessionOpen = session === "regular"
+      ? number("open")
+      : session === "premarket"
+      ? number("premarket_open")
+      : session === "afterhours"
+      ? number("postmarket_open")
+      : null;
+    const extendedLow = session === "premarket"
+      ? number("premarket_low")
+      : session === "afterhours"
+      ? number("postmarket_low")
+      : tickMinPrice;
+    const dailyLow = number("low");
+    const weeklyLow = number("low|1W");
     const supportChecked = session === "regular" && recentLow !== null && change5 !== null;
-    const support = supportChecked && change5 > 0 && price > recentLow
-      ? ([["Session low", number("low")], ["Weekly low", number("low|1W")]] as const)
-        .find(([, level]) => level !== null && level > 0 && Math.abs(recentLow - level) / level <= config.SUPPORT_TOLERANCE_PCT)
-      : undefined;
+    let support: readonly [string, number | null] | undefined;
+    if (supportChecked && change5 > 0 && price > recentLow) {
+      support = ([["Session low", dailyLow], ["Weekly low", weeklyLow]] as const)
+        .find(([, level]) => level !== null && level > 0 && Math.abs(recentLow - level) / level <= config.SUPPORT_TOLERANCE_PCT);
+    } else if (session !== "regular") {
+      const lowRef = extendedLow !== null && extendedLow > 0 && price > extendedLow ? extendedLow : null;
+      const bounceUp = trend5m !== null ? trend5m > 0 : (sessionOpen !== null ? price > sessionOpen : (gain !== null && gain > 0));
+      if (bounceUp) {
+        const levels = [
+          ["Daily low", dailyLow] as const,
+          ["Weekly low", weeklyLow] as const,
+        ];
+        const anchor = lowRef ?? price;
+        support = levels.find(([, level]) => level !== null && level > 0
+          && price > level && Math.abs(anchor - level) / level <= config.SUPPORT_TOLERANCE_PCT);
+      }
+    }
     const close = number("close");
     const regularGain = number("change");
     const change = number("change_abs") ?? (close !== null && regularGain !== null && regularGain > -100
@@ -213,7 +286,7 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
     delayed ||= typeof values.update_mode === "string" && values.update_mode.startsWith("delayed");
     const stock: Stock = {
       ticker, exchange: row.s.includes(":") ? row.s.split(":")[0] : null, name: typeof values.description === "string" ? values.description : ticker,
-      price, day_change_pct: gain, session, checked_at: checkedAt, volume, average_volume: average,
+      price, day_change_pct: gain, change_5m_pct: session === "regular" ? change5 : (trend5mPct ?? change5), session, checked_at: checkedAt, volume, average_volume: average,
       rel_volume: relative, free_float: float, turnover_pct: turnover, market_cap: number("market_cap_basic"),
       sector: typeof values.sector === "string" ? values.sector : null,
       analyst_rating: typeof values["AnalystRating.tr"] === "string" ? values["AnalystRating.tr"] : null,
@@ -227,20 +300,57 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal)
       prior_close: close !== null && change !== null ? close - change : null,
       open: number("open"), high: number("high"), low: number("low"),
       afterhours_price: number("postmarket_close"), afterhours_change_pct: number("postmarket_change"),
-      bounced_off: support?.[0] ?? null, support_checked: supportChecked, has_catalyst: null,
+      bounced_off: support?.[0] ?? null, support_checked: supportChecked || Boolean(support), has_catalyst: null,
     };
     priceGain.push(stock);
     if (enabled("MIN_REL_VOLUME") && (relative === null || relative < config.MIN_REL_VOLUME)) continue;
     if (enabled("MAX_FREE_FLOAT") && (!float || float >= config.MAX_FREE_FLOAT)) continue;
     if (enabled("MIN_TURNOVER_PCT") && ![turnover, floatTurnover].some((value) => value !== null && value >= config.MIN_TURNOVER_PCT)) continue;
-    if (enabled("SUPPORT_TOLERANCE_PCT") && !support) continue;
+    if (enabled("SUPPORT_TOLERANCE_PCT") && supportChecked && !support) continue;
+    if (tab === "gainers") {
+      const trendingUp5m = session === "regular"
+        ? (change5 !== null ? change5 > 0 : (gain !== null && gain > 0))
+        : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : (gain !== null && gain > 0)));
+      if (!trendingUp5m) continue;
+    } else if (tab === "dipped") {
+      if (!support) continue;
+      const macd = number("MACD.macd");
+      const macdSignal = number("MACD.signal");
+      const ema20 = number("EMA20");
+      if (session === "regular") {
+        const open1 = number("open|1");
+        const close1 = number("close|1");
+        const high1 = number("high|1");
+        const low1 = number("low|1");
+        const change1 = number("change|1");
+        const strongGreen1m = open1 !== null && close1 !== null && close1 > open1
+          && (high1 !== null && low1 !== null && high1 > low1 ? (close1 - open1) / (high1 - low1) >= 0.5 : true);
+        const strongMacd = macd !== null && macdSignal !== null && macd > macdSignal && macd > 0;
+        if (!strongGreen1m || (change1 !== null && change1 <= 0) || !strongMacd) continue;
+      } else {
+        const twoGreen1m = bars1m.length >= 2
+          ? bars1m[bars1m.length - 1].close > bars1m[bars1m.length - 1].open
+            && bars1m[bars1m.length - 2].close >= bars1m[bars1m.length - 2].open
+            && bars1m[bars1m.length - 1].close > bars1m[bars1m.length - 2].open
+          : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : (gain !== null && gain > 0)));
+        const strongMacd = macd !== null && macdSignal !== null
+          ? (macd > macdSignal && (macd > 0 || (ema20 !== null && price > ema20)))
+          : (ema20 === null || price > ema20);
+        if (!twoGreen1m || !strongMacd) continue;
+      }
+    }
     stocks.push({ ...stock, matched_at: checkedAt });
   }
+  if (tab === "gainers") {
+    stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity));
+  } else if (tab === "dipped") {
+    stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity) || (b.volume ?? 0) - (a.volume ?? 0));
+  }
   const note = session === "overnight"
-    ? "Overnight leaderboard snapshots have no trade timestamps or support bars. Regular prices and fundamentals come from TradingView when available."
+    ? "Overnight session active (8 p.m.–4 a.m. ET). Quotes come from overnight leaderboards with TradingView fundamentals and live scan momentum."
     : session === "regular"
-    ? "Support uses the current five-minute bar and session or weekly lows."
-    : "Support bounce data is unavailable in extended hours. Turn off that filter to see full matches.";
+    ? "Regular session active. Support uses 5-minute bars and session or weekly lows."
+    : `${session === "premarket" ? "Premarket" : "After-hours"} session active. Uses extended-hours quotes, session/weekly lows, and live scan momentum.`;
   return {
     stocks, last_scan: checkedAt, session, candidate_count: priceGain.length,
     match_count: stocks.length, price_gain_rows: priceGain,

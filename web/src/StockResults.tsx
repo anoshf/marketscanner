@@ -15,6 +15,7 @@ export type Stock = {
   name: string;
   price: number;
   day_change_pct: number | null;
+  change_5m_pct?: number | null;
   regular_change_pct?: number | null;
   regular_change?: number | null;
   prior_close?: number | null;

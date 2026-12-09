@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { Activity, ChevronDown, RotateCcw, SlidersHorizontal } from "lucide-react";
 import StockResults, { type ScanResults } from "./StockResults";
 
-import { defaults, loadConfig, scanMarket, settingsKey, validate, type Config, type NumericSetting } from "./scanner";
+import { defaults, loadConfig, scanMarket, settingsKey, validate, type Config, type NumericSetting, type ScanTab } from "./scanner";
+
+const tabs: { key: ScanTab; label: string }[] = [
+  { key: "turnover", label: "Turnover" },
+  { key: "gainers", label: "Gainers" },
+  { key: "dipped", label: "Dipped" },
+];
 
 type Setting = {
   key: NumericSetting;
@@ -20,29 +26,41 @@ const settings: Setting[] = [
   { key: "MIN_REL_VOLUME", label: "Minimum relative volume", description: "Volume compared with 3-month average", step: 0.1 },
   { key: "MAX_FREE_FLOAT", label: "Maximum free float (millions)", description: "Shares available to trade. Enter 2.5 for 2.5 million shares.", step: 0.000001, displayUnit: 1_000_000 },
   { key: "MIN_TURNOVER_PCT", label: "Minimum turnover", description: "Minimum share turnover (%)", step: 0.1 },
-  { key: "SUPPORT_TOLERANCE_PCT", label: "Support tolerance", description: "Requires a regular-hours bounce near a session or weekly low. 0.015 means 1.5%.", step: 0.001 },
-  { key: "SCAN_INTERVAL_SEC", label: "Scan interval", description: "Seconds between scans. Uses 15 seconds when off.", step: 1 },
+  { key: "SUPPORT_TOLERANCE_PCT", label: "Support tolerance", description: "Requires a bounce near a daily or weekly low. 0.015 means 1.5%.", step: 0.001 },
 ];
+
+function formatActiveFilters(config: Config) {
+  const off = new Set(config.DISABLED_SETTINGS);
+  const parts: string[] = [];
+  if (!off.has("MIN_PRICE")) parts.push(`Min $${config.MIN_PRICE}`);
+  if (!off.has("MAX_PRICE")) parts.push(`Max $${config.MAX_PRICE}`);
+  if (!off.has("MIN_DAY_CHANGE_PCT")) parts.push(`Gain ≥ ${config.MIN_DAY_CHANGE_PCT}%`);
+  if (!off.has("MIN_VOLUME")) parts.push(`Vol ≥ ${config.MIN_VOLUME / 1_000_000}M`);
+  if (!off.has("MIN_REL_VOLUME")) parts.push(`RelVol ≥ ${config.MIN_REL_VOLUME}x`);
+  if (!off.has("MAX_FREE_FLOAT")) parts.push(`Float < ${config.MAX_FREE_FLOAT / 1_000_000}M`);
+  if (!off.has("MIN_TURNOVER_PCT")) parts.push(`Turnover ≥ ${config.MIN_TURNOVER_PCT}%`);
+  if (!off.has("SUPPORT_TOLERANCE_PCT")) parts.push(`Support ≤ ${Number((config.SUPPORT_TOLERANCE_PCT * 100).toFixed(2))}%`);
+  return parts.length ? parts.join(" · ") : "No active filters";
+}
 
 function App() {
   const [config, setConfig] = useState(loadConfig);
+  const [activeTab, setActiveTab] = useState<ScanTab>("turnover");
   const [scan, setScan] = useState<ScanResults>({ stocks: [], last_scan: null });
   const [settingsExpanded, setSettingsExpanded] = useState(true);
   const [scanError, setScanError] = useState("");
   const [notice, setNotice] = useState("");
   const [scanning, setScanning] = useState(false);
-  const [revision, setRevision] = useState(0);
   const savedConfig = useRef(config);
 
   useEffect(() => {
     const controller = new AbortController();
     let timer: number;
-    const interval = config.DISABLED_SETTINGS.includes("SCAN_INTERVAL_SEC")
-      ? defaults.SCAN_INTERVAL_SEC : config.SCAN_INTERVAL_SEC;
+    const interval = defaults.SCAN_INTERVAL_SEC;
     async function refresh() {
       setScanning(true);
       try {
-        const result = await scanMarket(config, new Date(), controller.signal);
+        const result = await scanMarket(config, new Date(), controller.signal, activeTab);
         if (controller.signal.aborted) return;
         setScan((previous) => result.session === "paused" && previous.last_scan
           ? { ...previous, session: "paused", scan_note: result.scan_note } : result);
@@ -64,7 +82,7 @@ function App() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [config, revision]);
+  }, [config, activeTab]);
 
   const saveConfig = async (update: (current: Config) => Config) => {
     try {
@@ -81,7 +99,7 @@ function App() {
     }
   };
 
-  const lastScan = scan.last_scan;
+  const isLive = Boolean(!scanError && (scanning || (scan.session && scan.session !== "paused")));
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -89,24 +107,23 @@ function App() {
           <span className="brand-icon"><Activity size={21} strokeWidth={2.5} /></span>
           <span>Momentum<span className="brand-light">Scanner</span></span>
         </a>
-        <div className="connection"><span className="live-dot" /> Browser scanner</div>
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className="button button-secondary button-compact"
+            onClick={() => void saveConfig(() => ({ ...defaults, DISABLED_SETTINGS: [] }))}
+          >
+            <RotateCcw size={14} /> Reset
+          </button>
+          <div className="connection" title={scan.last_scan ? `Last scan ${new Date(scan.last_scan).toLocaleTimeString()}` : undefined}>
+            <span className={`live-dot${isLive ? " is-live" : ""}`} />
+            <span>MARKET MONITOR</span>
+          </div>
+        </div>
       </header>
 
       <div className="page-content">
-        <section className="page-heading">
-          <div>
-            <p className="eyebrow">MARKET MONITOR</p>
-            <h1>Scanner dashboard</h1>
-            <p className="subtitle">Tune your criteria and keep an eye on stocks matching your setup.</p>
-          </div>
-          <div className="scan-status">
-            <span className="status-pulse" />
-            <span>{scanning ? "Checking market…" : lastScan ? `Last scan ${new Date(lastScan).toLocaleTimeString()}` : scan.session === "paused" ? "Market scan paused" : "Waiting for first scan"}</span>
-            <button className="button button-secondary" disabled={scanning} onClick={() => setRevision((value) => value + 1)}>Scan now</button>
-          </div>
-        </section>
-
-        <section className="panel settings-panel" aria-labelledby="settings-heading">
+        <section className="panel settings-panel" aria-label="Filters">
           <div className="settings-header">
             <h2 className="panel-heading" id="settings-heading">
               <button
@@ -114,16 +131,13 @@ function App() {
                 className="settings-disclosure"
                 aria-expanded={settingsExpanded}
                 aria-controls="settings-content"
-                aria-labelledby="settings-label"
+                aria-label={settingsExpanded ? "Collapse filters" : "Expand filters"}
                 onClick={() => setSettingsExpanded((expanded) => !expanded)}
               >
-                <span className="heading-icon"><SlidersHorizontal size={19} aria-hidden /></span>
-                <span className="settings-heading-text">
-                  <span id="settings-label">Scan settings</span>
-                  {settingsExpanded && (
-                    <span className="settings-description">Changes save automatically when you leave a field.</span>
-                  )}
-                </span>
+                <span className="heading-icon"><SlidersHorizontal size={17} aria-hidden /></span>
+                {!settingsExpanded && (
+                  <span className="settings-summary">{formatActiveFilters(config)}</span>
+                )}
               </button>
             </h2>
             <button
@@ -189,23 +203,30 @@ function App() {
                         }}
                       />
                     </span>
-                    <span className="field-description">{description}</span>
+                    <span className="field-description" title={description}>{description}</span>
                   </div>
                 );
               })}
             </div>
-            <div className="settings-footer">
-              <span className="feedback" role="status">{notice}</span>
-              <div className="actions">
-                <button className="button button-secondary" onClick={() => void saveConfig(() => ({ ...defaults, DISABLED_SETTINGS: [] }))}>
-                  <RotateCcw size={16} /> Reset
-                </button>
-              </div>
-            </div>
+            {notice && <div className="feedback settings-compact-feedback" role="status">{notice}</div>}
           </div>
         </section>
 
         {scanError && <p role="alert">{scanError}</p>}
+        <div className="scanner-tabs" role="tablist" aria-label="Scanner views">
+          {tabs.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.key}
+              className="scanner-tab"
+              onClick={() => setActiveTab(tab.key)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
         <StockResults scan={scan} />
         <footer className="page-footer">Stock results update after each scanner cycle.</footer>
       </div>
