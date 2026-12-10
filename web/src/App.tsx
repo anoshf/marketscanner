@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, ChevronDown, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { Activity, Bell, ChevronDown, RotateCcw, SlidersHorizontal, X } from "lucide-react";
 import StockResults, { type ScanResults } from "./StockResults";
+import {
+  dispatchExternalAlerts,
+  formatAlert,
+  initAudioUnlock,
+  isNotificationsEnabled,
+  playAlertSound,
+  showBrowserNotification,
+  type StockAlert,
+} from "./alerts";
 
 import { defaults, loadConfig, scanMarket, settingsKey, validate, type Config, type NumericSetting, type ScanTab } from "./scanner";
 
@@ -51,7 +60,13 @@ function App() {
   const [scanError, setScanError] = useState("");
   const [notice, setNotice] = useState("");
   const [scanning, setScanning] = useState(false);
+  const [alerts, setAlerts] = useState<StockAlert[]>([]);
   const savedConfig = useRef(config);
+  const alertedRef = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    initAudioUnlock();
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -64,6 +79,26 @@ function App() {
         if (controller.signal.aborted) return;
         setScan((previous) => result.session === "paused" && previous.last_scan
           ? { ...previous, session: "paused", scan_note: result.scan_note } : result);
+        if (isNotificationsEnabled() && result.stocks.length && result.session && result.session !== "paused") {
+          const nowMs = Date.now();
+          const cooldownMs = 10 * 60_000;
+          const freshAlerts: StockAlert[] = [];
+          for (const stock of result.stocks) {
+            const key = `${activeTab}:${stock.ticker}`;
+            const lastAlerted = alertedRef.current.get(key) ?? 0;
+            if (nowMs - lastAlerted < cooldownMs) continue;
+            alertedRef.current.set(key, nowMs);
+            freshAlerts.push(formatAlert(activeTab, stock));
+          }
+          if (freshAlerts.length) {
+            playAlertSound();
+            setAlerts((prev) => [...freshAlerts, ...prev].slice(0, 4));
+            for (const alert of freshAlerts) {
+              showBrowserNotification(alert);
+              void dispatchExternalAlerts(alert);
+            }
+          }
+        }
         setScanError("");
       } catch (error) {
         if (!controller.signal.aborted)
@@ -230,6 +265,40 @@ function App() {
         <StockResults scan={scan} />
         <footer className="page-footer">Stock results update after each scanner cycle.</footer>
       </div>
+
+      {alerts.length > 0 && (
+        <aside className="alert-stack" aria-live="polite" aria-label="Stock match notifications">
+          {alerts.map((item) => (
+            <div className="alert-toast" key={item.id} role="status">
+              <div className="alert-toast-head">
+                <div className="alert-toast-title">
+                  <span className="alert-tab-badge"><Bell size={11} aria-hidden /> {item.tabLabel}</span>
+                  <strong className="alert-ticker">{item.stock.ticker}</strong>
+                  <span className="alert-price">{item.priceText}</span>
+                </div>
+                <button
+                  type="button"
+                  className="alert-dismiss"
+                  aria-label={`Dismiss ${item.stock.ticker} alert`}
+                  onClick={() => setAlerts((prev) => prev.filter((a) => a.id !== item.id))}
+                >
+                  <X size={14} aria-hidden />
+                </button>
+              </div>
+              <div className="alert-metrics">
+                <div><span>Vol</span><strong>{item.volumeText}</strong></div>
+                <div><span>Rel Vol</span><strong>{item.relVolumeText}</strong></div>
+                <div><span>Mkt Cap</span><strong>{item.marketCapText}</strong></div>
+                <div><span>Float</span><strong>{item.freeFloatText}</strong></div>
+                <div>
+                  <span>5m Gain</span>
+                  <strong className={(item.stock.change_5m_pct ?? 0) >= 0 ? "positive" : "negative"}>{item.gain5mText}</strong>
+                </div>
+              </div>
+            </div>
+          ))}
+        </aside>
+      )}
     </main>
   );
 }

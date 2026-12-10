@@ -1,9 +1,18 @@
 import type { Stock } from "./StockResults";
 import type { ScanTab } from "./scanner";
 
+export const NOTIFICATIONS_ENABLED = false;
+
 export const SMS_RECIPIENT = "+13233295156";
 export const SLACK_WEBHOOK_KEY = "momentum-scanner-slack-webhook";
 export const SMS_WEBHOOK_KEY = "momentum-scanner-sms-webhook";
+
+export function isNotificationsEnabled(): boolean {
+  if (NOTIFICATIONS_ENABLED) return true;
+  if (typeof window === "undefined") return false;
+  const { hostname } = window.location;
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
 
 export type StockAlert = {
   id: string;
@@ -63,7 +72,7 @@ function getAudioContext() {
 }
 
 export function initAudioUnlock() {
-  if (audioUnlocked) return;
+  if (!isNotificationsEnabled() || audioUnlocked) return;
   audioUnlocked = true;
   const unlock = () => {
     const ctx = getAudioContext();
@@ -74,6 +83,7 @@ export function initAudioUnlock() {
 }
 
 export function playAlertSound() {
+  if (!isNotificationsEnabled()) return;
   try {
     const ctx = getAudioContext();
     if (!ctx) return;
@@ -100,6 +110,7 @@ export function playAlertSound() {
 }
 
 export function showBrowserNotification(alert: StockAlert) {
+  if (!isNotificationsEnabled()) return;
   if (typeof window === "undefined" || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
   try {
@@ -126,6 +137,7 @@ function buildTextMessage(alert: StockAlert) {
 }
 
 export async function dispatchExternalAlerts(alert: StockAlert) {
+  if (!isNotificationsEnabled()) return;
   const text = buildTextMessage(alert);
   const slackUrl = readWebhook(import.meta.env.VITE_SLACK_WEBHOOK_URL, SLACK_WEBHOOK_KEY);
   const smsUrl = readWebhook(import.meta.env.VITE_SMS_WEBHOOK_URL, SMS_WEBHOOK_KEY);
