@@ -236,7 +236,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
   });
 
   return (
-    <section className="panel stocks-panel" aria-labelledby="stocks-heading">
+    <section id="scanner-results" className="panel stocks-panel" aria-labelledby="stocks-heading">
       <div className="stocks-heading">
         <div>
           <div className="title-with-count">

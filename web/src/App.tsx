@@ -16,7 +16,7 @@ import { defaults, loadConfig, scanMarket, settingsKey, validate, type Config, t
 const tabs: { key: ScanTab; label: string }[] = [
   { key: "turnover", label: "Turnover" },
   { key: "gainers", label: "Gainers" },
-  { key: "dipped", label: "Dipped" },
+  { key: "dipped", label: "Dippers" },
 ];
 
 type Setting = {
@@ -56,6 +56,11 @@ function App() {
   const [config, setConfig] = useState(loadConfig);
   const [activeTab, setActiveTab] = useState<ScanTab>("turnover");
   const [scan, setScan] = useState<ScanResults>({ stocks: [], last_scan: null });
+  const [tabCounts, setTabCounts] = useState<Record<ScanTab, number | null>>({
+    turnover: null,
+    gainers: null,
+    dipped: null,
+  });
   const [settingsExpanded, setSettingsExpanded] = useState(true);
   const [scanError, setScanError] = useState("");
   const [notice, setNotice] = useState("");
@@ -63,6 +68,12 @@ function App() {
   const [alerts, setAlerts] = useState<StockAlert[]>([]);
   const savedConfig = useRef(config);
   const alertedRef = useRef(new Map<string, number>());
+
+  const selectTab = (tab: ScanTab) => {
+    if (tab === activeTab) return;
+    setActiveTab(tab);
+    setScan({ stocks: [], last_scan: null });
+  };
 
   useEffect(() => {
     initAudioUnlock();
@@ -75,8 +86,29 @@ function App() {
     async function refresh() {
       setScanning(true);
       try {
-        const result = await scanMarket(config, new Date(), controller.signal, activeTab);
+        const now = new Date();
+        const [turnoverResult, gainersResult, dippedResult] = await Promise.allSettled([
+          scanMarket(config, now, controller.signal, "turnover"),
+          scanMarket(config, now, controller.signal, "gainers"),
+          scanMarket(config, now, controller.signal, "dipped"),
+        ]);
         if (controller.signal.aborted) return;
+        const results = {
+          turnover: turnoverResult,
+          gainers: gainersResult,
+          dipped: dippedResult,
+        };
+        const count = (result: PromiseSettledResult<ScanResults>) => result.status === "fulfilled"
+          ? result.value.match_count ?? result.value.stocks.length
+          : null;
+        setTabCounts({
+          turnover: count(turnoverResult),
+          gainers: count(gainersResult),
+          dipped: count(dippedResult),
+        });
+        const activeResult = results[activeTab];
+        if (activeResult.status === "rejected") throw activeResult.reason;
+        const result = activeResult.value;
         setScan((previous) => result.session === "paused" && previous.last_scan
           ? { ...previous, session: "paused", scan_note: result.scan_note } : result);
         if (isNotificationsEnabled() && result.stocks.length && result.session && result.session !== "paused") {
@@ -249,20 +281,40 @@ function App() {
 
         {scanError && <p role="alert">{scanError}</p>}
         <div className="scanner-tabs" role="tablist" aria-label="Scanner views">
-          {tabs.map((tab) => (
+          {tabs.map((tab, index) => (
             <button
               key={tab.key}
+              id={`scanner-tab-${tab.key}`}
               type="button"
               role="tab"
               aria-selected={activeTab === tab.key}
+              aria-controls="scanner-results"
+              tabIndex={activeTab === tab.key ? 0 : -1}
               className="scanner-tab"
-              onClick={() => setActiveTab(tab.key)}
+              onClick={() => selectTab(tab.key)}
+              aria-label={`${tab.label}: ${tabCounts[tab.key] ?? "count loading"}`}
+              onKeyDown={(event) => {
+                const nextIndex = event.key === "ArrowRight"
+                  ? (index + 1) % tabs.length
+                  : event.key === "ArrowLeft"
+                  ? (index + tabs.length - 1) % tabs.length
+                  : event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                  ? tabs.length - 1
+                  : index;
+                if (nextIndex === index) return;
+                event.preventDefault();
+                const nextTab = tabs[nextIndex];
+                selectTab(nextTab.key);
+                document.getElementById(`scanner-tab-${nextTab.key}`)?.focus();
+              }}
             >
-              {tab.label}
+              {tab.label} ({tabCounts[tab.key] ?? "…"})
             </button>
           ))}
         </div>
-        <StockResults scan={scan} />
+        <StockResults key={activeTab} scan={scan} />
         <footer className="page-footer">Stock results update after each scanner cycle.</footer>
       </div>
 

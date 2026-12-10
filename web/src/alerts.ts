@@ -32,7 +32,7 @@ export type StockAlert = {
 const tabLabels: Record<ScanTab, string> = {
   turnover: "Turnover",
   gainers: "Gainers",
-  dipped: "Dipped",
+  dipped: "Dippers",
 };
 
 const priceFormat = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });

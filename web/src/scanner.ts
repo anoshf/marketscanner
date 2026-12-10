@@ -19,10 +19,12 @@ const numericSettings = Object.keys(defaults) as NumericSetting[];
 export type Config = typeof defaults & { DISABLED_SETTINGS: NumericSetting[] };
 
 const initial: Config = {
-  ...defaults, MIN_PRICE: 2, MAX_PRICE: 1500,
-  DISABLED_SETTINGS: [],
+  ...defaults,
+  MAX_PRICE: 500,
+  MIN_VOLUME: 500_000,
+  DISABLED_SETTINGS: ["MIN_VOLUME", "MAX_FREE_FLOAT", "MIN_TURNOVER_PCT"],
 };
-export const settingsKey = "momentum-scanner-settings-v1";
+export const settingsKey = "momentum-scanner-settings-v2";
 
 export function validate(config: Config) {
   if (!numericSettings.every((key) => Number.isFinite(config[key]) && config[key] >= 0))
@@ -203,13 +205,14 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
       { left: "is_primary", operation: "equal", right: true },
       { left: priceField, operation: "greater", right: 0 },
     ];
-    const minPrice = tab === "turnover" ? (enabled("MIN_PRICE") ? config.MIN_PRICE : 0) : 2;
-    const maxPrice = tab === "turnover" ? (enabled("MAX_PRICE") ? config.MAX_PRICE : 0) : 1500;
+    const minPrice = enabled("MIN_PRICE") ? config.MIN_PRICE : (tab === "turnover" ? 0 : 2);
+    const maxPrice = enabled("MAX_PRICE") ? config.MAX_PRICE : (tab === "turnover" ? 0 : 1500);
     if (minPrice > 0) filters.push({ left: priceField, operation: "egreater", right: minPrice });
     if (maxPrice > 0) filters.push({ left: priceField, operation: "eless", right: maxPrice });
     if (enabled("MIN_DAY_CHANGE_PCT")) filters.push({ left: gainField, operation: "egreater", right: config.MIN_DAY_CHANGE_PCT });
+    else if (tab === "gainers") filters.push({ left: gainField, operation: "greater", right: 0 });
     if (enabled("MIN_VOLUME")) filters.push({ left: volumeField, operation: "egreater", right: config.MIN_VOLUME });
-    const sortBy = tab === "turnover" ? (enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField) : gainField;
+    const sortBy = tab === "gainers" ? gainField : (tab === "turnover" && enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField);
     rows = await screener({
       filter: filters, range: [0, 100],
       sort: { sortBy, sortOrder: "desc" },
@@ -230,8 +233,8 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
     const overnightQuote = overnight?.get(ticker.replace(/\./g, "-"));
     const price = overnightQuote?.price ?? number(priceField);
     const gain = overnightQuote?.gain ?? number(gainField);
-    const minPrice = tab === "turnover" ? (enabled("MIN_PRICE") ? config.MIN_PRICE : 0) : 2;
-    const maxPrice = tab === "turnover" ? (enabled("MAX_PRICE") ? config.MAX_PRICE : Infinity) : 1500;
+    const minPrice = enabled("MIN_PRICE") ? config.MIN_PRICE : (tab === "turnover" ? 0 : 2);
+    const maxPrice = enabled("MAX_PRICE") ? config.MAX_PRICE : (tab === "turnover" ? Infinity : 1500);
     if (price === null || price <= 0 || price < minPrice || price > maxPrice
       || (enabled("MIN_DAY_CHANGE_PCT") && (gain === null || gain < config.MIN_DAY_CHANGE_PCT))) continue;
 
@@ -262,10 +265,11 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
     const dailyLow = number("low");
     const weeklyLow = number("low|1W");
     const supportChecked = session === "regular" && recentLow !== null && change5 !== null;
+    const supportTolerance = tab === "dipped" ? defaults.SUPPORT_TOLERANCE_PCT : config.SUPPORT_TOLERANCE_PCT;
     let support: readonly [string, number | null] | undefined;
     if (supportChecked && change5 > 0 && price > recentLow) {
       support = ([["Session low", dailyLow], ["Weekly low", weeklyLow]] as const)
-        .find(([, level]) => level !== null && level > 0 && Math.abs(recentLow - level) / level <= config.SUPPORT_TOLERANCE_PCT);
+        .find(([, level]) => level !== null && level > 0 && Math.abs(recentLow - level) / level <= supportTolerance);
     } else if (session !== "regular") {
       const lowRef = extendedLow !== null && extendedLow > 0 && price > extendedLow ? extendedLow : null;
       const bounceUp = trend5m !== null ? trend5m > 0 : (sessionOpen !== null ? price > sessionOpen : (gain !== null && gain > 0));
@@ -276,7 +280,7 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
         ];
         const anchor = lowRef ?? price;
         support = levels.find(([, level]) => level !== null && level > 0
-          && price > level && Math.abs(anchor - level) / level <= config.SUPPORT_TOLERANCE_PCT);
+          && price > level && Math.abs(anchor - level) / level <= supportTolerance);
       }
     }
     const close = number("close");
@@ -303,14 +307,16 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
       bounced_off: support?.[0] ?? null, support_checked: supportChecked || Boolean(support), has_catalyst: null,
     };
     priceGain.push(stock);
-    if (enabled("MIN_REL_VOLUME") && (relative === null || relative < config.MIN_REL_VOLUME)) continue;
-    if (enabled("MAX_FREE_FLOAT") && (!float || float >= config.MAX_FREE_FLOAT)) continue;
-    if (enabled("MIN_TURNOVER_PCT") && ![turnover, floatTurnover].some((value) => value !== null && value >= config.MIN_TURNOVER_PCT)) continue;
-    if (enabled("SUPPORT_TOLERANCE_PCT") && supportChecked && !support) continue;
-    if (tab === "gainers") {
+    if (tab === "turnover") {
+      if (enabled("MIN_REL_VOLUME") && (relative === null || relative < config.MIN_REL_VOLUME)) continue;
+      if (enabled("MAX_FREE_FLOAT") && (!float || float >= config.MAX_FREE_FLOAT)) continue;
+      if (enabled("MIN_TURNOVER_PCT") && ![turnover, floatTurnover].some((value) => value !== null && value >= config.MIN_TURNOVER_PCT)) continue;
+      if (enabled("SUPPORT_TOLERANCE_PCT") && supportChecked && !support) continue;
+    } else if (tab === "gainers") {
+      if (gain === null || gain <= 0) continue;
       const trendingUp5m = session === "regular"
-        ? (change5 !== null ? change5 > 0 : (gain !== null && gain > 0))
-        : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : (gain !== null && gain > 0)));
+        ? (change5 !== null ? change5 > 0 : gain > 0)
+        : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : gain > 0));
       if (!trendingUp5m) continue;
     } else if (tab === "dipped") {
       if (!support) continue;
@@ -341,7 +347,9 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
     }
     stocks.push({ ...stock, matched_at: checkedAt });
   }
-  if (tab === "gainers") {
+  if (tab === "turnover") {
+    stocks.sort((a, b) => (b.turnover_pct ?? -Infinity) - (a.turnover_pct ?? -Infinity) || (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity));
+  } else if (tab === "gainers") {
     stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity));
   } else if (tab === "dipped") {
     stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity) || (b.volume ?? 0) - (a.volume ?? 0));
