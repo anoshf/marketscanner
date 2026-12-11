@@ -20,8 +20,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          package-manager-cache: false
       - run: npm ci
         working-directory: web
       - run: npm run build
