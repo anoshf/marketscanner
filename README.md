@@ -2,6 +2,7 @@
 
 Momentum Scanner tracks US stocks across premarket, regular trading, after-hours, and overnight sessions. The standalone React app in `web/` fetches screener snapshots directly in the browser, applies your filters locally, stores settings per device in `localStorage`, and triggers in-app and optional webhook alerts.
 
+
 ## Scanner views & filters
 
 The web scanner polls every 15 seconds across three views:
