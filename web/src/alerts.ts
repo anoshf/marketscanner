@@ -31,6 +31,7 @@ export type StockAlert = {
 
 const tabLabels: Record<ScanTab, string> = {
   turnover: "Turnover",
+  news: "News",
   gainers: "Gainers",
   dipped: "Dippers",
 };

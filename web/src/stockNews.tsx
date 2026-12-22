@@ -1,14 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { queryOptions, useQueries, useQuery } from "@tanstack/react-query";
+import { newsAge } from "./cache";
+import type { ScanResults } from "./StockResults";
+import { useState, type ReactNode } from "react";
 import { Check, Copy, Flame, Snowflake } from "lucide-react";
 import { reader } from "./reader";
 import { PriceSparkline } from "./PriceSparkline";
 
 export type NewsItem = { title: string; url: string; source: string; published: number };
 const sources: Record<string, string> = { "benzinga.com": "Benzinga", "stocktwits.com": "Stocktwits", "finviz.com": "Finviz" };
-const cache = new Map<string, { expires: number; request: Promise<NewsItem[]> }>();
-
-const NEWS_REFRESH_MS = 60_000;
-const NEWS_RETRY_MS = 15_000;
 const newsQueue: { priority: () => number; start: () => void }[] = [];
 let activeRequests = 0;
 
@@ -36,21 +35,22 @@ function queueNews<T>(priority: () => number, request: () => Promise<T>) {
   });
 }
 
-async function fetchNews(ticker: string, exchange: string | null | undefined, priority: () => number): Promise<NewsItem[]> {
+async function fetchNews(signal: AbortSignal, ticker: string, exchange: string | null | undefined, priority: () => number): Promise<NewsItem[]> {
   const market = ({ NMS: "NASDAQ", NGM: "NASDAQ", NCM: "NASDAQ", NYQ: "NYSE", ASE: "AMEX", PCX: "AMEX", NYSEARCA: "AMEX" } as Record<string, string>)[exchange ?? ""] ?? exchange;
   const symbol = market ? `${market}:${ticker.replace(/-/g, ".")}` : ticker;
   const url = `https://news-headlines.tradingview.com/v2/view/headlines/symbol?client=web&lang=en&symbol=${encodeURIComponent(symbol)}`;
   const json = await queueNews(priority, async () => {
-    const response = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+    signal.throwIfAborted();
+    const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]) });
     if (!response.ok) throw new Error("News feed unavailable.");
     const data = await response.json();
     if (!Array.isArray(data.items)) throw new Error("News feed unavailable.");
     return data;
   }).catch(async () => {
-    const text = await reader(url, undefined, false, priority);
+    const text = await reader(url, signal, false, priority);
     return JSON.parse(text.slice(text.indexOf("{")));
   });
-  if (!Array.isArray(json.items)) throw new Error("News feed unavailable.");
+  if (!Array.isArray(json.items) || !json.items.length || !json.items.some((item: { title: string; published: number; link: string }) => typeof item?.title === "string" && item.title.trim() && Number.isFinite(item.published) && typeof item.link === "string")) throw new Error("News feed unavailable.");
   return json.items.flatMap((item: { title: string; link: string; published: number; relatedSymbols?: { symbol: string }[] }) => {
     if (typeof item.title !== "string" || !Number.isFinite(item.published)
       || !item.relatedSymbols?.some(({ symbol }) => symbol.split(":").pop()?.replace(/\./g, "-") === ticker.replace(/\./g, "-"))) return [];
@@ -64,45 +64,41 @@ async function fetchNews(ticker: string, exchange: string | null | undefined, pr
   });
 }
 
-function getNews(ticker: string, exchange: string | null | undefined, priority: () => number) {
-  const key = `${exchange ?? ""}:${ticker}`;
-  const saved = cache.get(key);
-  if (saved && saved.expires > Date.now()) return saved.request;
-
-  const request = fetchNews(ticker, exchange, priority);
-  const entry = { expires: Infinity, request };
-  cache.set(key, entry);
-  void request.then(
-    () => { entry.expires = Date.now() + NEWS_REFRESH_MS; },
-    () => { entry.expires = Date.now() + NEWS_RETRY_MS; },
-  );
-  return request;
+function newsOptions(ticker: string, exchange?: string | null, turnover?: number | null) {
+  return queryOptions({
+    queryKey: ["news", "tradingview", exchange ?? "", ticker],
+    staleTime: newsAge,
+    queryFn: ({ signal }) => fetchNews(signal, ticker, exchange, () => turnover ?? -Infinity),
+  });
 }
 
-function useNews(ticker: string, exchange: string | null | undefined, turnover?: number | null) {
-  const [items, setItems] = useState<NewsItem[] | null>(null);
-  const [error, setError] = useState(false);
-  const priority = useRef(turnover);
-  priority.current = turnover;
-  useEffect(() => {
-    let active = true;
-    let timer: number;
-    const refresh = async () => {
-      let delay = NEWS_REFRESH_MS;
-      try {
-        const items = await getNews(ticker, exchange, () => priority.current ?? -Infinity);
-        if (active) { setItems(items); setError(false); }
-      } catch {
-        delay = NEWS_RETRY_MS;
-        if (active) setError(true);
-      } finally {
-        if (active) timer = window.setTimeout(refresh, delay);
-      }
-    };
-    void refresh();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [ticker, exchange]);
-  return { items, error };
+function useNews(ticker: string, exchange?: string | null, turnover?: number | null) {
+  const result = useQuery(newsOptions(ticker, exchange, turnover));
+  return { items: result.data, error: result.isError };
+}
+
+export function useTurnoverNews(...scans: (ScanResults | undefined)[]): ScanResults | undefined {
+  const base = scans.find(scan => scan !== undefined);
+  const candidates = new Map<string, ScanResults["stocks"][number]>();
+  for (const scan of scans) {
+    for (const stock of [...(scan?.stocks ?? []), ...(scan?.price_gain_rows ?? [])]) {
+      if (!candidates.has(stock.ticker) || stock.has_catalyst) candidates.set(stock.ticker, stock);
+    }
+  }
+  const rows = [...candidates.values()];
+  const results = useQueries({
+    queries: rows.map(stock => newsOptions(stock.ticker, stock.exchange, stock.turnover_pct)),
+  });
+  if (!base) return;
+  const stocks = rows.filter((stock, index) =>
+    stock.has_catalyst || results[index].data?.some(isRecentHeadline));
+  const pending = results.filter(result => result.isPending).length;
+  const unavailable = results.filter(result => result.isError).length;
+  return {
+    ...base, stocks, price_gain_rows: [], match_count: stocks.length,
+    candidate_count: rows.length,
+    scan_note: `Headlines from the past 36 hours. ${pending ? "Checking " + pending + " tickers. " : ""}${unavailable ? "Feed unavailable for " + unavailable + " tickers." : ""}`,
+  };
 }
 
 const up = /\b(?:rise[sn]?|rising|rose|rall(?:y|ies|ied)|jump\w*|surge\w*|soar\w*|climb\w*|spik\w*|gain\w*|pop\w*|up|higher)\b/i;
@@ -113,17 +109,8 @@ export function TickerTools({ ticker, name, exchange, gain, session, price, chec
   ticker: string; name: string; exchange?: string | null; gain: number | null;
   session?: "premarket" | "regular" | "afterhours" | "overnight"; price: number; checkedAt?: string; turnover?: number | null; children: ReactNode;
 }) {
-  const element = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(false);
   const [copied, setCopied] = useState<string>();
   const { items } = useNews(ticker, exchange, turnover);
-  useEffect(() => {
-    if (!element.current || visible) return;
-    const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) setVisible(true); });
-    observer.observe(element.current);
-    return () => observer.disconnect();
-  }, [visible]);
-
   const direction = gain === null ? 0 : Math.sign(gain);
   const article = direction && items?.find(({ title, published }) =>
     published >= Date.now() - 36 * 3_600_000 && published <= Date.now() + 300_000
@@ -153,9 +140,9 @@ export function TickerTools({ ticker, name, exchange, gain, session, price, chec
     setCopied("Copied");
   }
 
-  return <div className="ticker-tools" ref={element}>
+  return <div className="ticker-tools">
     <h3 className="detail-company"><strong className="stock-symbol">{ticker}</strong> <span>{name}</span></h3>
-    <PriceSparkline ticker={ticker} session={session} price={price} checkedAt={checkedAt} visible={visible} />
+    <PriceSparkline ticker={ticker} session={session} price={price} checkedAt={checkedAt} />
     <span className="detail-actions">
       <button className="stock-provider" type="button" onClick={() => void copy()} title={copied ?? "Copy ticker"} aria-label={`Copy ${ticker}`}>
         {copied === "Copied" ? <Check size={15} /> : <Copy size={15} />}
@@ -170,11 +157,25 @@ export function TickerTools({ ticker, name, exchange, gain, session, price, chec
   </div>;
 }
 
+export function isRecentHeadline({ published }: NewsItem) {
+  return published >= Date.now() - 36 * 3_600_000 && published <= Date.now() + 300_000;
+}
+
+export function DipperSymbol({ ticker, exchange, has_catalyst, turnover_pct }: {
+  ticker: string; exchange?: string | null; has_catalyst: boolean | null; turnover_pct: number | null;
+}) {
+  const { items } = useNews(ticker, exchange, turnover_pct);
+  const marked = has_catalyst || items?.some(isRecentHeadline);
+  return <span className="stock-symbol" title={marked ? "Recent news or catalyst" : undefined}>
+    {marked ? "* " : ""}{ticker}
+  </span>;
+}
+
 export function NewsSignal({ ticker, exchange, legacy, turnover }: { ticker: string; exchange?: string | null; legacy: boolean | null; turnover?: number | null }) {
   const { items, error } = useNews(ticker, exchange, turnover);
-  if (legacy || items?.some(({ published }) => published >= Date.now() - 36 * 3_600_000 && published <= Date.now() + 300_000))
+  if (legacy || items?.some(isRecentHeadline))
     return <>Recent headline found</>;
-  if (items || legacy === false) return <>None found</>;
+  if (items || legacy === false) return <>N/A</>;
   return <>{error ? "Unavailable" : "Checking news…"}</>;
 }
 
@@ -205,6 +206,7 @@ async function finvizNews(ticker: string, signal: AbortSignal): Promise<NewsItem
     const published = Date.parse(`${easternDate} ${parts[2]} ${parts[3]} ${offset || "GMT-5"}`);
     if (Number.isFinite(published)) articles.push({ title: link.textContent.trim(), url: url.href, source, published });
   }
+  if (!page.querySelector("#news-table tr a.tab-link-news")) throw new Error("Missing Finviz news table.");
   return articles;
 }
 
@@ -238,15 +240,12 @@ export function googleFinanceUrl(ticker: string, exchange?: string | null) {
 
 export function StockNews({ ticker, exchange, turnover }: { ticker: string; exchange?: string | null; turnover?: number | null }) {
   const { items, error } = useNews(ticker, exchange, turnover);
-  const [additional, setAdditional] = useState<NewsItem[] | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    finvizNews(ticker, controller.signal).then(
-      (articles) => { if (!controller.signal.aborted) setAdditional(articles); },
-      () => { if (!controller.signal.aborted) setAdditional([]); },
-    );
-    return () => controller.abort();
-  }, [ticker]);
+  const extra = useQuery({
+    queryKey: ["news", "finviz", ticker],
+    staleTime: newsAge,
+    queryFn: ({ signal }) => finvizNews(ticker, signal),
+  });
+  const additional = extra.data ?? (extra.isError ? [] : null);
   const symbol = encodeURIComponent(ticker);
   const merged = [...new Map([...(items ?? []), ...(additional ?? [])].map(item => [item.url, item])).values()];
   const recent = merged.filter(({ published }) => published >= Date.now() - 7 * 86_400_000 && published <= Date.now() + 300_000)

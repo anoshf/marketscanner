@@ -5,19 +5,36 @@ Momentum Scanner tracks US stocks across premarket, regular trading, after-hours
 
 ## Scanner views & filters
 
-The web scanner polls every 15 seconds across three views:
+The scanner shows the last successful results from IndexedDB while checking for fresh data. It polls only in visible tabs on weekdays from 4 a.m. to 8 p.m. Eastern. **Refresh** bypasses freshness checks for active requests.
 
 - **Turnover**: Filters stocks using your configured price, session gain, volume, relative volume, free float, share/float turnover, and regular-hours support bounce settings.
-- **Gainers**: Scans a `$2`–`$1,500` price range with your enabled gain, volume, relative volume, float, and turnover filters, requiring positive 5-minute/session momentum and sorting by session gain.
-- **Dipped**: Scans the `$2`–`$1,500` price range for stocks bouncing near daily or weekly support with bullish short-term momentum (1-minute green candle confirmation and MACD/EMA20 alignment).
+  - **News** inside Turnover shows unique tickers across all scanner views and Turnover candidates with a catalyst or a headline in the past 36 hours.
+- **Gainers**: Shows only stocks with market cap strictly above $50 billion, volume of at least 10 million shares, relative volume of at least 3×, and positive five-minute change, ranked by that change descending. This view ignores Turnover filters.
+- **Dippers**: Applies the enabled Turnover filters, ranks matching stocks by percentage above the regular-session low and shows the closest 100. Outside regular hours it uses the latest regular close and low. A leading `* ` marks recent news (36 hours) or a catalyst.
 
-When the filter panel is collapsed, a compact summary shows all currently active thresholds. You can toggle individual filters on/off or reset to defaults from the top bar. If no stocks pass every filter, the results view lets you switch between **All filters** and **Price, gain & volume** candidates.
+When the filter panel is collapsed, a compact summary shows all currently active thresholds. You can toggle individual filters on/off or reset to defaults from the top bar. Tab counts follow each view’s selected result filter before text search. If no stocks pass every filter in Turnover, the results view lets you switch between **All filters** and **Price, gain & volume** candidates.
+
+## Browser data cache
+
+TanStack Query restores successful queries from IndexedDB, with a 10-day maximum age and one-second write throttling. Increase the buster in `web/src/cache.ts` when the cached format or scan logic changes. The app can still fetch data when browser storage is unavailable.
+
+| Data | Weekdays 4 a.m.–8 p.m. ET | Other hours |
+| --- | --- | --- |
+| Scans and quotes | 20 seconds | 5 minutes |
+| Headlines and catalysts by symbol | 5 minutes | 15 minutes |
+| Current / completed session candles | 30 seconds / 7 days | 30 seconds / 7 days |
+| Reference fields by listing | 24 hours | 24 hours |
+
+- TradingView scanner POSTs include quotes and fundamentals. Views share identical in-flight payloads, and each view renders independently. The reference cache fills missing display fields after filtering.
+- Overnight, the three Finsuba boards share the rate-limited Jina Reader queue. The TradingView enrichment POST needs their ticker list. Weekend pauses retain the last available scan.
+- News loads progressively with up to six concurrent TradingView requests. Jina Reader is a fallback. Expanding a symbol also requests Finviz stories and visible Yahoo Finance charts through the same rate-limited reader.
+- Browser-managed fonts and static assets, outbound links, notification webhooks and transient tick history are outside the query cache.
 
 ## Alerts & stock details
 
 - **Match notifications**: New matches during active sessions (with a 10-minute cooldown per tab and ticker) play a Web Audio chime, display dismissible toast cards with key metrics (price, volume, relative volume, market cap, free float, and 5-minute gain), and trigger browser `Notification` popups when permitted.
 - **External webhooks (optional)**: Configure `VITE_SLACK_WEBHOOK_URL` / `VITE_SMS_WEBHOOK_URL` at build time or set `momentum-scanner-slack-webhook` / `momentum-scanner-sms-webhook` in `localStorage` to forward alerts from the browser.
-- **Fundamentals & charts**: Results include Overview, Prices, Sessions, Volume & float, and Signals column views (covering market cap, sector, analyst rating, P/E, EPS, dividend yield, 20-day EMA, and 14-day RSI). Expanding a ticker opens external links (Google Finance, Stock Analysis, TradingView), recent headlines, and a session sparkline.
+- **Fundamentals & charts**: Results include Overview, Prices, Sessions, Volume & float, and Signals column views (covering market cap, sector, analyst rating, P/E, EPS, dividend yield, 20-day EMA, and 14-day RSI). The second column shows a session sparkline. Multiple tickers can stay expanded across tab changes until closed or the page reloads. Expanding a ticker opens external links (Google Finance, Stock Analysis, TradingView), recent headlines, and a session sparkline.
 - **News badges**: Fire and snowflake badges appear when a recent ticker headline (within 36 hours) describes a news-linked move matching the direction of the reported session change.
 - **Sparklines**: Load available 5-minute Yahoo Finance history during premarket, regular trading, and after-hours, and plot live observed prices during overnight sessions.
 

@@ -13,7 +13,8 @@ export const defaults = {
   SCAN_INTERVAL_SEC: 15,
 };
 
-export type ScanTab = "turnover" | "gainers" | "dipped";
+export const gainersLimits = { cap: 50_000_000_000, volume: 10_000_000, rvol: 3 } as const;
+export type ScanTab = "turnover" | "news" | "gainers" | "dipped";
 export type NumericSetting = keyof typeof defaults;
 const numericSettings = Object.keys(defaults) as NumericSetting[];
 export type Config = typeof defaults & { DISABLED_SETTINGS: NumericSetting[] };
@@ -87,7 +88,6 @@ const columns = [
   "open", "high", "low", "postmarket_close", "postmarket_change", "premarket_close", "premarket_change",
   "change|5", "low|5", "low|1W", "change_abs", "postmarket_volume", "premarket_volume",
   "premarket_open", "premarket_high", "premarket_low", "postmarket_open", "postmarket_high", "postmarket_low",
-  "change|1", "open|1", "close|1", "high|1", "low|1", "MACD.macd", "MACD.signal",
   "update_mode",
   "sector", "AnalystRating.tr", "EMA20", "RSI", "price_earnings_ttm",
   "earnings_per_share_diluted_ttm", "earnings_per_share_diluted_yoy_growth_ttm", "dividends_yield_current",
@@ -103,6 +103,36 @@ function quoteNumber(text: string) {
   if (!match) return NaN;
   const scale = { K: 1_000, M: 1_000_000, B: 1_000_000_000 };
   return Number(match[1]) * (scale[match[2] as keyof typeof scale] ?? 1);
+}
+
+// Different scan views can compile to the same POST. Cancel the shared transport
+// only when the last TanStack observer has stopped waiting for it.
+const requests = new Map<string, { promise: Promise<unknown>; controller: AbortController; users: number }>();
+async function shared<T>(key: string, signal: AbortSignal, load: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let request = requests.get(key);
+  if (!request) {
+    const controller = new AbortController();
+    request = { controller, users: 0, promise: load(controller.signal) };
+    requests.set(key, request);
+  }
+  const entry = request;
+  entry.users++;
+  const release = () => {
+    if (--entry.users === 0) {
+      requests.delete(key);
+      entry.controller.abort();
+    }
+  };
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const result = await entry.promise;
+    signal.throwIfAborted();
+    return result as T;
+  } finally {
+    signal.removeEventListener("abort", release);
+    if (!signal.aborted) release();
+  }
 }
 
 async function overnightQuotes(signal: AbortSignal) {
@@ -129,6 +159,7 @@ async function overnightQuotes(signal: AbortSignal) {
   for (const board of boards) {
     if (board.status === "fulfilled") for (const quote of board.value) quotes.set(quote.ticker.replace(/\./g, "-"), quote);
   }
+  if (!quotes.size) throw new Error("No valid overnight quotes.");
   return quotes;
 }
 
@@ -152,52 +183,58 @@ function deriveTickSignals(ticks: TickPoint[], nowMs: number) {
   const trend5m = window5m.length >= 2 && window5m[window5m.length - 1].price !== window5m[0].price
     ? window5m[window5m.length - 1].price - window5m[0].price
     : null;
-  const trend5mPct = window5m.length >= 2 && window5m[0].price > 0
-    ? ((window5m[window5m.length - 1].price - window5m[0].price) / window5m[0].price) * 100
+  // Extended sessions need a full five-minute history, allowing for polling jitter.
+  const target = nowMs - 5 * 60_000;
+  const baseline = ticks.slice().reverse().find(point => point.time <= target);
+  const trend5mPct = baseline && baseline.price > 0 && target - baseline.time <= 30_000
+    ? (ticks[ticks.length - 1].price - baseline.price) / baseline.price * 100
     : null;
   const minPrice = ticks.length ? Math.min(...ticks.map((point) => point.price)) : null;
-  const byMinute = new Map<number, { open: number; close: number }>();
-  for (const point of ticks) {
-    const bucket = Math.floor(point.time / 60_000);
-    const bar = byMinute.get(bucket);
-    if (!bar) byMinute.set(bucket, { open: point.price, close: point.price });
-    else bar.close = point.price;
-  }
-  const bars1m = [...byMinute.entries()].sort((a, b) => a[0] - b[0]).map(([, bar]) => bar);
-  return { trend5m, trend5mPct, minPrice, bars1m };
+  return { trend5m, trend5mPct, minPrice };
 }
 
 async function screener(body: object, signal: AbortSignal): Promise<ScreenerRow[]> {
-  const response = await fetch("https://scanner.tradingview.com/america/scan", {
-    method: "POST",
-    headers: { "Content-Type": "text/plain" },
-    body: JSON.stringify({ columns, ...body }),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+  const payload = JSON.stringify({ columns, ...body });
+  return shared(payload, signal, async signal => {
+    const response = await fetch("https://scanner.tradingview.com/america/scan", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: payload,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    });
+    if (!response.ok) throw new Error(`TradingView returned HTTP ${response.status}.`);
+    const result = await response.json();
+    if (!Array.isArray(result.data)) throw new Error("TradingView returned an unexpected response.");
+    if (!result.data.length || !result.data.every((row: ScreenerRow) =>
+      typeof row?.s === "string" && Array.isArray(row.d) && row.d.length >= columns.length
+        && typeof row.d[0] === "string" && row.d[0].trim())) throw new Error("No valid scanner rows.");
+    return result.data;
   });
-  if (!response.ok) throw new Error(`TradingView returned HTTP ${response.status}.`);
-  const result = await response.json();
-  if (!Array.isArray(result.data)) throw new Error("TradingView returned an unexpected response.");
-  return result.data;
 }
 
-export async function scanMarket(config: Config, now: Date, signal: AbortSignal, tab: ScanTab = "turnover"): Promise<ScanResults> {
-  const session = marketClock(now);
+export async function scanMarket(config: Config, now: Date, signal: AbortSignal, tab: Exclude<ScanTab, "news"> = "turnover"): Promise<ScanResults> {
+  const currentSession = marketClock(now);
+  const dippers = tab === "dipped";
+  const gainers = tab === "gainers";
+  const session = dippers && currentSession !== "paused" ? "regular" : currentSession;
   if (session === "paused") {
     return { stocks: [], last_scan: null, session, scan_note: "US stock scanning resumes Sunday at 8 p.m. Eastern." };
   }
 
-  const enabled = (key: NumericSetting) => !config.DISABLED_SETTINGS.includes(key);
+  const enabled = (key: NumericSetting) => !gainers && !config.DISABLED_SETTINGS.includes(key);
   const gainField = session === "regular" ? "change" : session === "premarket" ? "premarket_change" : "postmarket_change";
   const priceField = session === "regular" ? "close" : session === "premarket" ? "premarket_close" : "postmarket_close";
   const volumeField = session === "regular" ? "volume" : session === "premarket" ? "premarket_volume" : "postmarket_volume";
+  const minPrice = enabled("MIN_PRICE") ? config.MIN_PRICE : 0;
+  const maxPrice = enabled("MAX_PRICE") ? config.MAX_PRICE : Infinity;
   let rows: ScreenerRow[];
-  const overnight = session === "overnight" ? await overnightQuotes(signal) : null;
+  const overnight = session === "overnight" ? await shared("overnight", signal, overnightQuotes) : null;
   if (overnight) {
     const names = [...overnight.values()].map(({ ticker }) => ticker.replace(/-/g, "."));
     const details = names.length ? await screener({
       filter: [{ left: "is_primary", operation: "equal", right: true }, { left: "name", operation: "in_range", right: names }],
       range: [0, names.length],
-    }, signal).catch(() => []) : [];
+    }, signal) : [];
     const byTicker = new Map(details.map(row => [String(row.d[0]).replace(/\./g, "-"), row]));
     rows = [...overnight].map(([key, quote]) => byTicker.get(key) ?? { s: quote.ticker, d: [quote.ticker, quote.name] });
   } else {
@@ -205,20 +242,24 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
       { left: "is_primary", operation: "equal", right: true },
       { left: priceField, operation: "greater", right: 0 },
     ];
-    const minPrice = enabled("MIN_PRICE") ? config.MIN_PRICE : (tab === "turnover" ? 0 : 2);
-    const maxPrice = enabled("MAX_PRICE") ? config.MAX_PRICE : (tab === "turnover" ? 0 : 1500);
+    if (dippers) filters.push({ left: "low", operation: "greater", right: 0 });
     if (minPrice > 0) filters.push({ left: priceField, operation: "egreater", right: minPrice });
-    if (maxPrice > 0) filters.push({ left: priceField, operation: "eless", right: maxPrice });
+    if (Number.isFinite(maxPrice)) filters.push({ left: priceField, operation: "eless", right: maxPrice });
     if (enabled("MIN_DAY_CHANGE_PCT")) filters.push({ left: gainField, operation: "egreater", right: config.MIN_DAY_CHANGE_PCT });
-    else if (tab === "gainers") filters.push({ left: gainField, operation: "greater", right: 0 });
+    if (gainers) filters.push(
+      { left: "market_cap_basic", operation: "greater", right: gainersLimits.cap },
+      { left: volumeField, operation: "egreater", right: gainersLimits.volume },
+    );
     if (enabled("MIN_VOLUME")) filters.push({ left: volumeField, operation: "egreater", right: config.MIN_VOLUME });
-    const sortBy = tab === "gainers" ? gainField : (tab === "turnover" && enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField);
+    const sortBy = gainers ? "change|5" : enabled("MIN_DAY_CHANGE_PCT") ? gainField : volumeField;
     rows = await screener({
-      filter: filters, range: [0, 100],
+      filter: filters, range: [0, dippers || gainers ? 10000 : 100],
       sort: { sortBy, sortOrder: "desc" },
     }, signal);
   }
 
+  if (!overnight && !rows.some(row => (finite(row.d[columns.indexOf(priceField)]) ?? 0) > 0))
+    throw new Error("No valid scanner prices.");
   const checkedAtDate = new Date();
   const checkedAtMs = checkedAtDate.getTime();
   const checkedAt = checkedAtDate.toISOString();
@@ -230,22 +271,23 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
     const values = Object.fromEntries(columns.map((key, index) => [key, row.d[index]]));
     const number = (key: Column) => finite(values[key]);
     const ticker = typeof values.name === "string" ? values.name : row.s.slice(row.s.lastIndexOf(":") + 1);
+    if (gainers && (number("market_cap_basic") ?? 0) <= gainersLimits.cap) continue;
     const overnightQuote = overnight?.get(ticker.replace(/\./g, "-"));
     const price = overnightQuote?.price ?? number(priceField);
     const gain = overnightQuote?.gain ?? number(gainField);
-    const minPrice = enabled("MIN_PRICE") ? config.MIN_PRICE : (tab === "turnover" ? 0 : 2);
-    const maxPrice = enabled("MAX_PRICE") ? config.MAX_PRICE : (tab === "turnover" ? Infinity : 1500);
     if (price === null || price <= 0 || price < minPrice || price > maxPrice
       || (enabled("MIN_DAY_CHANGE_PCT") && (gain === null || gain < config.MIN_DAY_CHANGE_PCT))) continue;
 
     const volume = overnightQuote?.volume ?? number(volumeField);
     if (enabled("MIN_VOLUME") && (volume === null || volume < config.MIN_VOLUME)) continue;
-    const ticks = recordTick(session, ticker, price, checkedAtMs);
-    const { trend5m, trend5mPct, minPrice: tickMinPrice, bars1m } = deriveTickSignals(ticks, checkedAtMs);
+    const ticks = dippers ? [] : recordTick(session, ticker, price, checkedAtMs);
+    const { trend5m, trend5mPct, minPrice: tickMinPrice } = deriveTickSignals(ticks, checkedAtMs);
     const average = number("average_volume_90d_calc");
     const float = number("float_shares_outstanding");
     const shares = number("total_shares_outstanding_fundamental") || float;
     const relative = volume !== null && average ? volume / average : null;
+    if (gainers && (volume === null || volume < gainersLimits.volume
+      || relative === null || relative < gainersLimits.rvol)) continue;
     const turnover = volume !== null && shares ? volume / shares * 100 : null;
     const floatTurnover = volume !== null && float ? volume / float * 100 : null;
     const recentLow = number("low|5");
@@ -263,9 +305,10 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
       ? number("postmarket_low")
       : tickMinPrice;
     const dailyLow = number("low");
+    if (dippers && (dailyLow === null || dailyLow <= 0 || dailyLow > price)) continue;
     const weeklyLow = number("low|1W");
     const supportChecked = session === "regular" && recentLow !== null && change5 !== null;
-    const supportTolerance = tab === "dipped" ? defaults.SUPPORT_TOLERANCE_PCT : config.SUPPORT_TOLERANCE_PCT;
+    const supportTolerance = gainers ? defaults.SUPPORT_TOLERANCE_PCT : config.SUPPORT_TOLERANCE_PCT;
     let support: readonly [string, number | null] | undefined;
     if (supportChecked && change5 > 0 && price > recentLow) {
       support = ([["Session low", dailyLow], ["Weekly low", weeklyLow]] as const)
@@ -290,8 +333,9 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
     delayed ||= typeof values.update_mode === "string" && values.update_mode.startsWith("delayed");
     const stock: Stock = {
       ticker, exchange: row.s.includes(":") ? row.s.split(":")[0] : null, name: typeof values.description === "string" ? values.description : ticker,
-      price, day_change_pct: gain, change_5m_pct: session === "regular" ? change5 : (trend5mPct ?? change5), session, checked_at: checkedAt, volume, average_volume: average,
-      rel_volume: relative, free_float: float, turnover_pct: turnover, market_cap: number("market_cap_basic"),
+      distance_pct: dippers && dailyLow ? (price - dailyLow) / dailyLow * 100 : undefined,
+      price, day_change_pct: gain, change_5m_pct: session === "regular" ? change5 : trend5mPct, session, checked_at: checkedAt, volume, average_volume: average,
+      rel_volume: relative, free_float: float, shares_outstanding: number("total_shares_outstanding_fundamental"), turnover_pct: turnover, market_cap: number("market_cap_basic"),
       sector: typeof values.sector === "string" ? values.sector : null,
       analyst_rating: typeof values["AnalystRating.tr"] === "string" ? values["AnalystRating.tr"] : null,
       ema_20: number("EMA20"),
@@ -306,53 +350,31 @@ export async function scanMarket(config: Config, now: Date, signal: AbortSignal,
       afterhours_price: number("postmarket_close"), afterhours_change_pct: number("postmarket_change"),
       bounced_off: support?.[0] ?? null, support_checked: supportChecked || Boolean(support), has_catalyst: null,
     };
-    priceGain.push(stock);
-    if (tab === "turnover") {
+    if (!gainers) {
+      if (!dippers) priceGain.push(stock);
       if (enabled("MIN_REL_VOLUME") && (relative === null || relative < config.MIN_REL_VOLUME)) continue;
       if (enabled("MAX_FREE_FLOAT") && (!float || float >= config.MAX_FREE_FLOAT)) continue;
       if (enabled("MIN_TURNOVER_PCT") && ![turnover, floatTurnover].some((value) => value !== null && value >= config.MIN_TURNOVER_PCT)) continue;
       if (enabled("SUPPORT_TOLERANCE_PCT") && supportChecked && !support) continue;
-    } else if (tab === "gainers") {
-      if (gain === null || gain <= 0) continue;
-      const trendingUp5m = session === "regular"
-        ? (change5 !== null ? change5 > 0 : gain > 0)
-        : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : gain > 0));
-      if (!trendingUp5m) continue;
-    } else if (tab === "dipped") {
-      if (!support) continue;
-      const macd = number("MACD.macd");
-      const macdSignal = number("MACD.signal");
-      const ema20 = number("EMA20");
-      if (session === "regular") {
-        const open1 = number("open|1");
-        const close1 = number("close|1");
-        const high1 = number("high|1");
-        const low1 = number("low|1");
-        const change1 = number("change|1");
-        const strongGreen1m = open1 !== null && close1 !== null && close1 > open1
-          && (high1 !== null && low1 !== null && high1 > low1 ? (close1 - open1) / (high1 - low1) >= 0.5 : true);
-        const strongMacd = macd !== null && macdSignal !== null && macd > macdSignal && macd > 0;
-        if (!strongGreen1m || (change1 !== null && change1 <= 0) || !strongMacd) continue;
-      } else {
-        const twoGreen1m = bars1m.length >= 2
-          ? bars1m[bars1m.length - 1].close > bars1m[bars1m.length - 1].open
-            && bars1m[bars1m.length - 2].close >= bars1m[bars1m.length - 2].open
-            && bars1m[bars1m.length - 1].close > bars1m[bars1m.length - 2].open
-          : (trend5m !== null ? trend5m > 0 : (sessionOpen !== null && sessionOpen > 0 ? price > sessionOpen : (gain !== null && gain > 0)));
-        const strongMacd = macd !== null && macdSignal !== null
-          ? (macd > macdSignal && (macd > 0 || (ema20 !== null && price > ema20)))
-          : (ema20 === null || price > ema20);
-        if (!twoGreen1m || !strongMacd) continue;
-      }
-    }
+    } else if ((stock.change_5m_pct ?? 0) <= 0) continue;
     stocks.push({ ...stock, matched_at: checkedAt });
   }
   if (tab === "turnover") {
     stocks.sort((a, b) => (b.turnover_pct ?? -Infinity) - (a.turnover_pct ?? -Infinity) || (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity));
   } else if (tab === "gainers") {
-    stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity));
-  } else if (tab === "dipped") {
-    stocks.sort((a, b) => (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity) || (b.volume ?? 0) - (a.volume ?? 0));
+    stocks.sort((a, b) => b.change_5m_pct! - a.change_5m_pct! || a.ticker.localeCompare(b.ticker));
+    return {
+      stocks, last_scan: checkedAt, session, match_count: stocks.length,
+      scan_note: `${delayed ? "Some quotes are delayed. " : ""}Market cap above $50B · RVOL ≥ 3× · Volume ≥ 10M · Positive 5-minute change, highest first.${session === "regular" ? "" : " Requires five minutes of observed prices."}`,
+    };
+  } else if (dippers) {
+    stocks.sort((a, b) => a.distance_pct! - b.distance_pct! || a.ticker.localeCompare(b.ticker));
+    const ranked = stocks.slice(0, 100);
+    const period = currentSession === "regular" ? "Since the 9:30 a.m. ET open" : "Latest regular session at close";
+    return {
+      stocks: ranked, last_scan: checkedAt, session, candidate_count: stocks.length, match_count: ranked.length,
+      scan_note: `${delayed ? "Some quotes are delayed. " : ""}${period} · Closest 100 matching stocks by % above daily low · * Recent news or catalyst`,
+    };
   }
   const note = session === "overnight"
     ? "Overnight session active (8 p.m.–4 a.m. ET). Quotes come from overnight leaderboards with TradingView fundamentals and live scan momentum."

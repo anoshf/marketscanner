@@ -1,4 +1,7 @@
-import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { DAY, marketDate } from "./cache";
+import { marketClock } from "./scanner";
+import { useEffect, useRef, useState } from "react";
 import { reader } from "./reader";
 
 type Point = { time: number; price: number };
@@ -26,33 +29,21 @@ function range(session: Session, minute: number) {
 }
 
 const histories = new Map<string, Point[]>();
-const seeds = new Map<string, { request: Promise<Point[]>; expires: number }>();
-
-async function fetchHistory(ticker: string): Promise<ChartData> {
+async function fetchHistory(ticker: string, session: Session, date: string, signal: AbortSignal): Promise<Point[]> {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=5m&range=1d&includePrePost=true`;
-  const text = await reader(url);
-  return JSON.parse(text.slice(text.indexOf("{")));
-}
-
-function getSeed(ticker: string, session: Session, time: number) {
-  const date = sessionTime(time, session).date;
-  const key = `${ticker}:${session}:${date}`;
-  const cached = seeds.get(key);
-  if (cached && cached.expires > Date.now()) return cached.request;
-  const request = fetchHistory(ticker).then(data => {
-    const series = data.chart?.result?.[0];
-    const close = series?.indicators?.quote?.[0]?.close;
-    return (series?.timestamp ?? []).flatMap((seconds, index) => {
-      const price = close?.[index];
-      const time = seconds * 1000;
-      if (typeof price !== "number" || !Number.isFinite(price) || price <= 0 || !Number.isFinite(time)) return [];
-      const bar = sessionTime(time, session);
-      return bar.date === date && range(session, bar.minute) ? [{ time, price }] : [];
-    });
-  }).catch(() => []);
-  seeds.set(key, { request, expires: Date.now() + 15 * 60_000 });
-  if (seeds.size > 500) seeds.delete(seeds.keys().next().value!);
-  return request;
+  const text = await reader(url, signal);
+  const data: ChartData = JSON.parse(text.slice(text.indexOf("{")));
+  const series = data.chart?.result?.[0];
+  const close = series?.indicators?.quote?.[0]?.close;
+  const points = (series?.timestamp ?? []).flatMap((seconds, index) => {
+    const price = close?.[index];
+    const time = seconds * 1000;
+    if (typeof price !== "number" || !Number.isFinite(price) || price <= 0 || !Number.isFinite(time)) return [];
+    const bar = sessionTime(time, session);
+    return bar.date === date && range(session, bar.minute) ? [{ time, price }] : [];
+  });
+  if (!points.length) throw new Error("No valid session candles.");
+  return points;
 }
 
 function record(key: string, points: Point[]) {
@@ -63,9 +54,17 @@ function record(key: string, points: Point[]) {
   return merged;
 }
 
-export function PriceSparkline({ ticker, session, price, checkedAt, visible }: {
-  ticker: string; session?: Session; price: number; checkedAt?: string; visible: boolean;
+export function PriceSparkline({ ticker, session, price, checkedAt }: {
+  ticker: string; session?: Session; price: number; checkedAt?: string;
 }) {
+  const chart = useRef<SVGSVGElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!chart.current) return;
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(chart.current);
+    return () => observer.disconnect();
+  }, []);
   const time = checkedAt ? Date.parse(checkedAt) : NaN;
   const key = session && Number.isFinite(time) ? `${ticker}:${session}:${sessionTime(time, session).day}` : ticker;
   const [samples, setSamples] = useState<{ key: string; points: Point[] }>();
@@ -74,18 +73,20 @@ export function PriceSparkline({ ticker, session, price, checkedAt, visible }: {
     setSamples({ key, points: record(key, [{ time, price }]) });
   }, [key, time, price]);
 
+  const date = session && Number.isFinite(time) ? sessionTime(time, session).date : "";
+  const symbol = ticker.replace(/\./g, "-");
+  const { data: candles } = useQuery({
+    queryKey: ["candles", symbol, "5m", "1d", session, date],
+    enabled: Boolean(visible && session && session !== "overnight" && date),
+    staleTime: () => marketDate() === date && marketClock(new Date()) === session ? 30_000 : 7 * DAY,
+    queryFn: ({ signal }) => fetchHistory(symbol, session!, date, signal),
+  });
   useEffect(() => {
-    if (!visible || !session || session === "overnight" || !Number.isFinite(time)) return;
-    let active = true;
-    void getSeed(ticker.replace(/\./g, "-"), session, time).then(points => {
-      if (active && points.length) {
-        const recorded = histories.get(key) ?? [];
-        histories.set(key, points.filter(point => point.time <= time));
-        setSamples({ key, points: record(key, recorded) });
-      }
-    });
-    return () => { active = false; };
-  }, [visible, key, ticker, session, time]);
+    if (!candles) return;
+    const recorded = histories.get(key) ?? [];
+    histories.set(key, candles.filter(point => point.time <= time));
+    setSamples({ key, points: record(key, recorded) });
+  }, [candles, key, time]);
 
   const points = samples?.key === key ? samples.points : [];
   const values = points.map(point => point.price);
@@ -100,7 +101,7 @@ export function PriceSparkline({ ticker, session, price, checkedAt, visible }: {
   const upper = values.length ? Math.max(...values) + last * 0.00025 : 1;
   const span = points.length > 1 ? points[points.length - 1].time - points[0].time : 1;
   const line = points.map(({ time, price }) => `${2 + 52 * (time - points[0].time) / span},${20 - 18 * (price - lower) / (upper - lower)}`).join(" ");
-  return <svg className="price-sparkline" data-direction={direction} viewBox="0 0 56 22" role="img" aria-label={label}>
+  return <svg ref={chart} className="price-sparkline" data-direction={direction} viewBox="0 0 56 22" role="img" aria-label={label}>
     <title>{label}</title>
     {values.length > 1
       ? <polyline points={line} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" strokeLinecap="round" />

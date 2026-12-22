@@ -1,11 +1,12 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronsUpDown, Search } from "lucide-react";
 
+import { PriceSparkline } from "./PriceSparkline";
 import googleLogo from "./provider-icons/google.ico";
 import stockAnalysisLogo from "./provider-icons/stockanalysis.png";
 import tradingViewLogo from "./provider-icons/tradingview.ico";
 
-import { googleFinanceUrl, normalizeExchange, NewsSignal, StockNews, TickerTools } from "./stockNews";
+import { DipperSymbol, googleFinanceUrl, normalizeExchange, NewsSignal, StockNews, TickerTools } from "./stockNews";
 
 type Session = "regular" | "afterhours" | "premarket" | "overnight";
 
@@ -33,12 +34,14 @@ export type Stock = {
   dividend_yield_pct?: number | null;
   open?: number | null;
   high?: number | null;
+  distance_pct?: number;
   low?: number | null;
   avg_vol_3m?: number | null;
   average_volume?: number | null;
   session?: Session;
   rel_volume: number | null;
   free_float: number | null;
+  shares_outstanding?: number | null;
   turnover_pct: number | null;
   bounced_off: string | null;
   support_checked?: boolean;
@@ -113,17 +116,15 @@ const formatNumber = (value: number | null | undefined) => value == null ? "Unav
 const stockColumns = {
   ticker: { label: "Symbol", text: true, render: (stock) => <span className="stock-symbol">{stock.ticker}</span> },
   price: { label: "Price", render: (stock) => formatPrice(stock.price) },
-  day_change_pct: { label: "Session change", render: (stock) => (
-    <>
-      {stock.day_change_pct == null ? <span aria-label="Unavailable">—</span> : <Change value={stock.day_change_pct} />}
-      {stock.session && <div className="session-name">{sessionLabels[stock.session]}</div>}
-    </>
-  ) },
+  change_5m_pct: { label: "5m change", render: (stock) => stock.change_5m_pct == null
+    ? <span aria-label="Five-minute change unavailable">—</span>
+    : <Change value={stock.change_5m_pct} /> },
   regular_change_pct: { label: "Regular change %", render: (stock) => <Change value={stock.regular_change_pct} /> },
   regular_change: { label: "Regular change $", render: (stock) => <Change value={stock.regular_change} suffix="" /> },
   prior_close: { label: "Previous close", render: (stock) => formatPrice(stock.prior_close) },
   open: { label: "Open", render: (stock) => formatPrice(stock.open) },
   high: { label: "High", render: (stock) => formatPrice(stock.high) },
+  distance_pct: { label: "% above low", render: (stock) => formatPercent(stock.distance_pct ?? null) },
   low: { label: "Low", render: (stock) => formatPrice(stock.low) },
   afterhours_change_pct: { label: "After-hours change", render: (stock) => <Change value={stock.afterhours_change_pct} /> },
   afterhours_price: { label: "After-hours price", render: (stock) => formatPrice(stock.afterhours_price) },
@@ -155,40 +156,64 @@ function renderCell(stock: Stock, key: ColumnKey, compact: boolean) {
 
 const detailViews: { label: string; columns: ColumnKey[] }[] = [
   { label: "Prices", columns: ["price", "prior_close", "open", "high", "low", "regular_change"] },
-  { label: "Sessions", columns: ["regular_change_pct", "day_change_pct", "afterhours_change_pct", "afterhours_price"] },
+  { label: "Sessions", columns: ["regular_change_pct", "change_5m_pct", "afterhours_change_pct", "afterhours_price"] },
   { label: "Volume & float", columns: ["volume", "avg_vol_3m", "rel_volume", "turnover_pct", "free_float", "market_cap"] },
   { label: "Signals", columns: ["bounced_off", "has_catalyst", "matched_at"] },
 ];
 
 const overviewLead: ColumnKey[] = [
-  "day_change_pct", "price", "volume", "rel_volume", "turnover_pct", "has_catalyst",
+  "change_5m_pct", "price", "volume", "rel_volume", "turnover_pct", "has_catalyst",
   "free_float", "market_cap", "sector", "analyst_rating", "avg_vol_3m",
   "pe_ttm", "eps_diluted_ttm", "eps_diluted_growth_pct", "dividend_yield_pct", "ema_20", "rsi_14",
 ];
-const views = [
+const standardViews = [
   { label: "Overview", columns: [...new Set([...overviewLead, ...detailViews.flatMap(({ columns }) => columns)])] },
   ...detailViews,
 ];
 
-export default function StockResults({ scan }: { scan: ScanResults }) {
-  const { stocks: fullMatches, last_scan: lastScan, candidate_count: candidates, match_count: matches, session, scan_note: note } = scan;
+const dipperViews = standardViews.map(({ label, columns }) => {
+  const lead: ColumnKey[] = label === "Overview" ? ["price", "low", "distance_pct"] : ["distance_pct"];
+  return { label, columns: [...new Set([...lead, ...columns])] };
+});
+
+export type ResultsMode = "full" | "news" | "price-gain" | null;
+
+export function showCandidates(scan: ScanResults, mode: ResultsMode) {
+  return mode === "price-gain" || (mode === null && !scan.stocks.length && !!scan.price_gain_rows?.length);
+}
+
+export default function StockResults({ scan, expanded, toggleDetails, refreshing, news, gainers, dippers, resultsMode, setResultsMode }: {
+  scan: ScanResults;
+  expanded: ReadonlySet<string>;
+  toggleDetails: (ticker: string) => void;
+  refreshing: boolean;
+  news?: ScanResults | null;
+  gainers: boolean;
+  dippers: boolean;
+  resultsMode: ResultsMode;
+  setResultsMode: (mode: ResultsMode) => void;
+}) {
+  const views = dippers ? dipperViews : standardViews;
+  const { stocks: fullMatches, last_scan: lastScan, candidate_count: candidates, match_count: matches, session } = scan;
+  const showingNews = resultsMode === "news";
+  const note = showingNews ? news?.scan_note : scan.scan_note;
   const priceGainRows = scan.price_gain_rows ?? [];
-  const [resultsMode, setResultsMode] = useState<"full" | "price-gain" | null>(null);
-  const showingPriceGain = resultsMode === "price-gain" || (resultsMode === null && !fullMatches.length && priceGainRows.length > 0);
-  const stocks = showingPriceGain ? priceGainRows : fullMatches;
+  const showingPriceGain = showCandidates(scan, resultsMode);
+  const stocks = showingNews ? news?.stocks ?? [] : showingPriceGain ? priceGainRows : fullMatches;
   const summary = session === "paused"
     ? "Scanner paused. Showing any results from the last completed scan."
+    : showingNews ? `${stocks.length} of ${news?.candidate_count ?? 0} scanned tickers have recent news or a catalyst.`
+    : dippers && lastScan ? `Showing ${fullMatches.length} of ${candidates} stocks ranked by distance from the daily low.`
     : lastScan && candidates !== undefined && matches !== undefined
       ? `${session ? `${sessionLabels[session]} · ` : ""}${matches} full-filter matches among ${candidates} candidates in the last scan.`
       : "Stocks passing your scanner criteria";
   const [view, setView] = useState(0);
   const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: ColumnKey; direction: "ascending" | "descending" }>({
-    key: "turnover_pct",
-    direction: "descending",
+    key: dippers ? "distance_pct" : gainers ? "change_5m_pct" : "turnover_pct",
+    direction: dippers ? "ascending" : "descending",
   });
-  const visibleColumns: ColumnKey[] = ["ticker", ...views[view].columns];
+  const columnCount = 2 + views[view].columns.length;
   const columnLabel = (key: ColumnKey) => {
     if (showingPriceGain && key === "matched_at") return "Last checked";
     if (showingPriceGain && key === "avg_vol_3m") return "Average volume";
@@ -230,9 +255,9 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
         ? left.localeCompare(right)
         : Number(left) - Number(right);
     }
-    const sessionChange = sort.key === "turnover_pct"
-      ? (b.day_change_pct ?? -Infinity) - (a.day_change_pct ?? -Infinity) : 0;
-    return comparison * (sort.direction === "ascending" ? 1 : -1) || sessionChange || a.ticker.localeCompare(b.ticker);
+    const fiveMinuteChange = sort.key === "turnover_pct"
+      ? (b.change_5m_pct ?? -Infinity) - (a.change_5m_pct ?? -Infinity) : 0;
+    return comparison * (sort.direction === "ascending" ? 1 : -1) || fiveMinuteChange || a.ticker.localeCompare(b.ticker);
   });
 
   return (
@@ -240,21 +265,29 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
       <div className="stocks-heading">
         <div>
           <div className="title-with-count">
-            <h2 id="stocks-heading">{showingPriceGain ? "Price, gain & volume candidates" : "Matching stocks"}</h2>
+            <h2 id="stocks-heading">{showingNews ? "Stocks with news" : showingPriceGain ? "Price, gain & volume candidates" : "Matching stocks"}</h2>
             <span className="count-badge">{search ? `${visibleStocks.length} / ${stocks.length}` : stocks.length}</span>
           </div>
           <p>{summary}</p>
           {showingPriceGain && <p className="scan-note">These quotes pass the enabled price, gain, and minimum volume checks.</p>}
           {note && <p className="scan-note">{note}</p>}
         </div>
-        <span className="auto-refresh"><span className="live-dot" /> Refreshes while open</span>
+        <span className="auto-refresh" role="status">
+          {lastScan && `Updated at ${new Date(lastScan).toLocaleTimeString()}`}
+          {refreshing && <span>Refreshing…</span>}
+        </span>
       </div>
-      {(priceGainRows.length > 0 || resultsMode !== null) && (
+      {(news !== undefined || priceGainRows.length > 0 || resultsMode !== null) && (
         <div className="results-toolbar">
           <div className="results-views" role="group" aria-label="Result filters">
-            <button type="button" aria-pressed={!showingPriceGain} onClick={() => setResultsMode("full")}>
+            <button type="button" aria-pressed={!showingPriceGain && !showingNews} onClick={() => setResultsMode("full")}>
               All filters ({fullMatches.length})
             </button>
+            {news !== undefined && (
+              <button type="button" aria-pressed={showingNews} onClick={() => setResultsMode("news")}>
+                News ({news?.stocks.length ?? 0})
+              </button>
+            )}
             <button type="button" aria-pressed={showingPriceGain} onClick={() => setResultsMode("price-gain")}>
               Price, gain & volume ({priceGainRows.length})
             </button>
@@ -286,6 +319,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
               <th scope="col" className="stock-column" aria-sort={sort.key === "ticker" ? sort.direction : undefined}>
                 {sortButton("ticker")}
               </th>
+              <th scope="col">Sparkline</th>
               {views[view].columns.map((key) => (
                 <th key={key} scope="col" data-numeric={!("text" in stockColumns[key])} aria-sort={sort.key === key ? sort.direction : undefined}>
                   {sortButton(key)}
@@ -295,7 +329,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
           </thead>
           <tbody>
             {visibleStocks.map((stock) => {
-              const isExpanded = stock.ticker === expanded;
+              const isExpanded = expanded.has(stock.ticker);
               const detailsId = `stock-details-${stock.ticker}`;
               return (
                 <Fragment key={stock.ticker}>
@@ -305,12 +339,16 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                         <button className="stock-expand" type="button" aria-expanded={isExpanded}
                           aria-controls={isExpanded ? detailsId : undefined}
                           aria-label={`${isExpanded ? "Hide" : "Show"} details for ${stock.ticker}`}
-                          onClick={() => setExpanded(isExpanded ? null : stock.ticker)}>
+                          onClick={() => toggleDetails(stock.ticker)}>
                           <ChevronDown size={14} aria-hidden />
                         </button>
-                        {stockColumns.ticker.render(stock)}
+                        {dippers ? <DipperSymbol {...stock} /> : stockColumns.ticker.render(stock)}
                       </div>
                     </th>
+                    <td>
+                      <PriceSparkline ticker={stock.ticker} session={stock.session}
+                        price={stock.price} checkedAt={stock.checked_at} />
+                    </td>
                     {views[view].columns.map((key) => (
                       <td key={key} data-numeric={!("text" in stockColumns[key])}>
                         {renderCell(stock, key, view === 0)}
@@ -319,7 +357,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
                   </tr>
                   {isExpanded && (
                     <tr className="stock-detail-row">
-                      <td colSpan={visibleColumns.length}>
+                      <td colSpan={columnCount}>
                         <div className="stock-details" id={detailsId}>
                           <ExpandedStockHeader {...stock} />
                           {detailViews.map(({ label, columns }) => (
@@ -345,7 +383,7 @@ export default function StockResults({ scan }: { scan: ScanResults }) {
             })}
             {!visibleStocks.length && (
               <tr>
-                <td className="empty-state" colSpan={visibleColumns.length}>
+                <td className="empty-state" colSpan={columnCount}>
                   <div className="empty-icon"><Activity size={20} /></div>
                   <strong>{search && stocks.length ? "No results for this search" : session === "paused" ? "Scanning is paused" : lastScan ? "No stocks match these settings" : "Waiting for scanner results"}</strong>
                   {search && stocks.length > 0 && <button type="button" className="button button-secondary" onClick={() => setQuery("")}>Clear search</button>}

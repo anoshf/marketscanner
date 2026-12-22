@@ -1,6 +1,9 @@
+import { useIsRestoring, useQueryClient } from "@tanstack/react-query";
+import { useMarketPeriod, useScan } from "./useScans";
 import { useEffect, useRef, useState } from "react";
-import { Activity, Bell, ChevronDown, RotateCcw, SlidersHorizontal, X } from "lucide-react";
-import StockResults, { type ScanResults } from "./StockResults";
+import { Activity, Bell, ChevronDown, RefreshCw, RotateCcw, SlidersHorizontal, X } from "lucide-react";
+import { useTurnoverNews } from "./stockNews";
+import StockResults, { showCandidates, type ResultsMode, type ScanResults } from "./StockResults";
 import {
   dispatchExternalAlerts,
   formatAlert,
@@ -11,7 +14,7 @@ import {
   type StockAlert,
 } from "./alerts";
 
-import { defaults, loadConfig, scanMarket, settingsKey, validate, type Config, type NumericSetting, type ScanTab } from "./scanner";
+import { defaults, loadConfig, settingsKey, validate, type Config, type NumericSetting, type ScanTab } from "./scanner";
 
 const tabs: { key: ScanTab; label: string }[] = [
   { key: "turnover", label: "Turnover" },
@@ -55,16 +58,38 @@ function formatActiveFilters(config: Config) {
 function App() {
   const [config, setConfig] = useState(loadConfig);
   const [activeTab, setActiveTab] = useState<ScanTab>("turnover");
-  const [scan, setScan] = useState<ScanResults>({ stocks: [], last_scan: null });
-  const [tabCounts, setTabCounts] = useState<Record<ScanTab, number | null>>({
-    turnover: null,
-    gainers: null,
-    dipped: null,
-  });
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  function toggleDetails(ticker: string) {
+    setExpanded(previous => {
+      const next = new Set(previous);
+      if (next.has(ticker)) next.delete(ticker);
+      else next.add(ticker);
+      return next;
+    });
+  }
+  const client = useQueryClient();
+  const current = useMarketPeriod();
+  const turnover = useScan("turnover", config, current);
+  const gainers = useScan("gainers", config, current);
+  const dipped = useScan("dipped", config, current);
+  const news = useTurnoverNews(turnover.data, gainers.data, dipped.data);
+  const scans = { turnover: turnover.data, gainers: gainers.data, dipped: dipped.data, news };
+  const errors = { turnover: turnover.error, gainers: gainers.error, dipped: dipped.error, news: turnover.error };
+  const scanning = turnover.fetching || gainers.fetching || dipped.fetching;
+  const restoring = useIsRestoring();
+  const [modes, setModes] = useState<Partial<Record<ScanTab, ResultsMode>>>({});
+  const scan = scans[activeTab] ?? { stocks: [], last_scan: null };
+  const selectedScan = activeTab === "turnover" && modes.turnover === "news" ? "news" : activeTab;
+  const scanError = errors[selectedScan];
+  function count(tab: ScanTab): number | string {
+    if (tab === "turnover" && modes.turnover === "news") return count("news");
+    const result = scans[tab];
+    if (!result) return errors[tab] ? "—" : "…";
+    return showCandidates(result, modes[tab] ?? null) ? result.price_gain_rows?.length ?? 0 : result.stocks.length;
+  }
   const [settingsExpanded, setSettingsExpanded] = useState(true);
-  const [scanError, setScanError] = useState("");
   const [notice, setNotice] = useState("");
-  const [scanning, setScanning] = useState(false);
+  const openedAt = useRef(Date.now());
   const [alerts, setAlerts] = useState<StockAlert[]>([]);
   const savedConfig = useRef(config);
   const alertedRef = useRef(new Map<string, number>());
@@ -72,7 +97,6 @@ function App() {
   const selectTab = (tab: ScanTab) => {
     if (tab === activeTab) return;
     setActiveTab(tab);
-    setScan({ stocks: [], last_scan: null });
   };
 
   useEffect(() => {
@@ -80,76 +104,29 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    const interval = defaults.SCAN_INTERVAL_SEC;
-    async function refresh() {
-      setScanning(true);
-      try {
-        const now = new Date();
-        const [turnoverResult, gainersResult, dippedResult] = await Promise.allSettled([
-          scanMarket(config, now, controller.signal, "turnover"),
-          scanMarket(config, now, controller.signal, "gainers"),
-          scanMarket(config, now, controller.signal, "dipped"),
-        ]);
-        if (controller.signal.aborted) return;
-        const results = {
-          turnover: turnoverResult,
-          gainers: gainersResult,
-          dipped: dippedResult,
-        };
-        const count = (result: PromiseSettledResult<ScanResults>) => result.status === "fulfilled"
-          ? result.value.match_count ?? result.value.stocks.length
-          : null;
-        setTabCounts({
-          turnover: count(turnoverResult),
-          gainers: count(gainersResult),
-          dipped: count(dippedResult),
-        });
-        const activeResult = results[activeTab];
-        if (activeResult.status === "rejected") throw activeResult.reason;
-        const result = activeResult.value;
-        setScan((previous) => result.session === "paused" && previous.last_scan
-          ? { ...previous, session: "paused", scan_note: result.scan_note } : result);
-        if (isNotificationsEnabled() && result.stocks.length && result.session && result.session !== "paused") {
-          const nowMs = Date.now();
-          const cooldownMs = 10 * 60_000;
-          const freshAlerts: StockAlert[] = [];
-          for (const stock of result.stocks) {
-            const key = `${activeTab}:${stock.ticker}`;
-            const lastAlerted = alertedRef.current.get(key) ?? 0;
-            if (nowMs - lastAlerted < cooldownMs) continue;
-            alertedRef.current.set(key, nowMs);
-            freshAlerts.push(formatAlert(activeTab, stock));
-          }
-          if (freshAlerts.length) {
-            playAlertSound();
-            setAlerts((prev) => [...freshAlerts, ...prev].slice(0, 4));
-            for (const alert of freshAlerts) {
-              showBrowserNotification(alert);
-              void dispatchExternalAlerts(alert);
-            }
-          }
-        }
-        setScanError("");
-      } catch (error) {
-        if (!controller.signal.aborted)
-          setScanError(error instanceof TypeError || (error instanceof Error && error.name === "AbortError")
-            ? "Could not reach TradingView. Check your connection and try again."
-            : error instanceof Error ? error.message : "Market data is unavailable.");
-      } finally {
-        if (!controller.signal.aborted) {
-          setScanning(false);
-          timer = window.setTimeout(refresh, interval * 1000);
+    const result = scans[selectedScan];
+    if (!result?.last_scan || Date.parse(result.last_scan) < openedAt.current || scanError) return;
+    if (isNotificationsEnabled() && result.stocks.length && result.session && result.session !== "paused") {
+      const nowMs = Date.now();
+      const cooldownMs = 10 * 60_000;
+      const freshAlerts: StockAlert[] = [];
+      for (const stock of result.stocks) {
+        const key = `${selectedScan}:${stock.ticker}`;
+        const lastAlerted = alertedRef.current.get(key) ?? 0;
+        if (nowMs - lastAlerted < cooldownMs) continue;
+        alertedRef.current.set(key, nowMs);
+        freshAlerts.push(formatAlert(selectedScan, stock));
+      }
+      if (freshAlerts.length) {
+        playAlertSound();
+        setAlerts((prev) => [...freshAlerts, ...prev].slice(0, 4));
+        for (const alert of freshAlerts) {
+          showBrowserNotification(alert);
+          void dispatchExternalAlerts(alert);
         }
       }
     }
-    void refresh();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [config, activeTab]);
+  }, [selectedScan, scans[selectedScan], scanError]);
 
   const saveConfig = async (update: (current: Config) => Config) => {
     try {
@@ -175,6 +152,10 @@ function App() {
           <span>Momentum<span className="brand-light">Scanner</span></span>
         </a>
         <div className="topbar-actions">
+          <button type="button" className="button button-secondary button-compact"
+            disabled={restoring} onClick={() => void client.refetchQueries({ type: "active" }, { cancelRefetch: false })}>
+            <RefreshCw size={14} /> Refresh
+          </button>
           <button
             type="button"
             className="button button-secondary button-compact"
@@ -292,7 +273,7 @@ function App() {
               tabIndex={activeTab === tab.key ? 0 : -1}
               className="scanner-tab"
               onClick={() => selectTab(tab.key)}
-              aria-label={`${tab.label}: ${tabCounts[tab.key] ?? "count loading"}`}
+              aria-label={`${tab.label}: ${count(tab.key)}`}
               onKeyDown={(event) => {
                 const nextIndex = event.key === "ArrowRight"
                   ? (index + 1) % tabs.length
@@ -310,12 +291,15 @@ function App() {
                 document.getElementById(`scanner-tab-${nextTab.key}`)?.focus();
               }}
             >
-              {tab.label} ({tabCounts[tab.key] ?? "…"})
+              {tab.label} ({count(tab.key)})
             </button>
           ))}
         </div>
-        <StockResults key={activeTab} scan={scan} />
-        <footer className="page-footer">Stock results update after each scanner cycle.</footer>
+        {!restoring && <StockResults refreshing={scanning} key={activeTab} gainers={activeTab === "gainers"} dippers={activeTab === "dipped"} scan={scan} resultsMode={modes[activeTab] ?? null}
+          expanded={expanded} toggleDetails={toggleDetails}
+          news={activeTab === "turnover" ? scans.news ?? null : undefined}
+          setResultsMode={mode => setModes(previous => ({ ...previous, [activeTab]: mode }))} />}
+        <footer className="page-footer">Stock results refresh automatically during extended market hours.</footer>
       </div>
 
       {alerts.length > 0 && (
